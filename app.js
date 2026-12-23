@@ -13,7 +13,7 @@ import {
   extractVoiceprint,
   compareVoiceprints,
   mergeVoiceprints,
-} from './voiceprint.js?v=8';
+} from './voiceprint.js?v=9';
 
 // ============================================================
 // State & Persistence
@@ -505,6 +505,16 @@ async function callGeminiGenerateContent(model, payload, timeoutMs = 20000) {
   const firstMode = cachedGeminiEndpointMode || 'aistudio';
   let result = await tryEndpoint(firstMode);
 
+  // Auto-retry transient 503/429 overload errors (common on Gemini Free Tier)
+  if (!result.ok && (result.status === 503 || result.status === 429)) {
+    await new Promise((r) => setTimeout(r, 1500));
+    result = await tryEndpoint(firstMode);
+  }
+  if (!result.ok && result.status === 503) {
+    await new Promise((r) => setTimeout(r, 2500));
+    result = await tryEndpoint(firstMode);
+  }
+
   // If AI Studio rejects an AQ. key (e.g. Vertex AI Express Mode key), auto-fallback to Vertex AI endpoint
   if (
     !result.ok &&
@@ -613,19 +623,23 @@ async function transcribeAudio(wavBuffer) {
   let body = buildPayload(withRefUsed);
   let data;
   try {
-    data = await callGeminiGenerateContent(asrModel, body, 18000);
+    data = await callGeminiGenerateContent(asrModel, body, 22000);
   } catch (err) {
-    if (asrModel !== 'gemini-3.5-flash-lite' && /404|403|not found|no longer available/i.test(err.message)) {
+    const altModel = asrModel === 'gemini-3.5-flash-lite' ? 'gemini-3.5-flash' : 'gemini-3.5-flash-lite';
+    if (/503|429|overloaded|high demand|UNAVAILABLE/i.test(err.message)) {
+      // Cross-model fallback when one Gemini model is temporarily overloaded (503)
+      data = await callGeminiGenerateContent(altModel, body, 22000);
+    } else if (asrModel !== 'gemini-3.5-flash-lite' && /404|403|not found|no longer available/i.test(err.message)) {
       cachedAsrModelFallback = 'gemini-3.5-flash-lite';
-      data = await callGeminiGenerateContent('gemini-3.5-flash-lite', body, 18000);
+      data = await callGeminiGenerateContent('gemini-3.5-flash-lite', body, 22000);
     } else if (/thinkingConfig|thinkingLevel/i.test(err.message)) {
       delete body.generationConfig.thinkingConfig;
-      data = await callGeminiGenerateContent(asrModel, body, 18000);
+      data = await callGeminiGenerateContent(asrModel, body, 22000);
     } else if (withRefUsed && /超时|连接失败|Load failed/i.test(err.message)) {
       // Auto-retry once with smaller single-audio payload if VPN/network choked on 2 clips
       withRefUsed = false;
       body = buildPayload(false);
-      data = await callGeminiGenerateContent('gemini-3.5-flash-lite', body, 18000);
+      data = await callGeminiGenerateContent('gemini-3.5-flash-lite', body, 22000);
     } else {
       throw err;
     }
