@@ -11,7 +11,7 @@
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="icon.svg" />
-  <link rel="stylesheet" href="styles.css?v=4" />
+  <link rel="stylesheet" href="styles.css?v=5" />
 </head>
 <body>
   <!-- Top Navigation -->
@@ -132,10 +132,20 @@
       </div>
 
       <div class="field">
-        <label for="asrProvider">语音转写引擎（负责听懂现场说话）</label>
+        <label for="asrProvider">语音转写与声纹引擎（负责听懂现场说话 + 分辨我和别人）</label>
         <select id="asrProvider">
-          <option value="gemini">Gemini 3.5 Flash-Lite 音频直出（推荐：粤语/普通话/中英混杂强）</option>
+          <option value="gemini-flash">Gemini 3.5 Flash（高精度推荐：支持 AI 声纹比对 + 粤语/普通话）</option>
+          <option value="gemini-lite">Gemini 3.5 Flash-Lite（极速省额度 + AI 声纹比对）</option>
           <option value="openai">OpenAI Whisper (whisper-1)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="asrLanguage">现场主要语言（指定语言可大幅提升转写准确率）</label>
+        <select id="asrLanguage">
+          <option value="auto">自动识别（粤语 / 普通话 / 英文混杂）</option>
+          <option value="zh">普通话为主（+ 英文专业词）</option>
+          <option value="yue">粤语为主（+ 英文专业词）</option>
         </select>
       </div>
 
@@ -192,6 +202,6 @@
 
   <div id="toast" class="toast"></div>
 
-  <script type="module" src="app.js?v=4"></script>
+  <script type="module" src="app.js?v=5"></script>
 </body>
 </html>

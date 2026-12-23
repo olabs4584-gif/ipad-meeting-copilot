@@ -3,6 +3,9 @@ import {
   downsampleBuffer,
   computeRMS,
   concatFloat32,
+  highPassFilter,
+  normalizeAudio,
+  extractBestVoicedClip,
   encodeWAV,
   arrayBufferToBase64,
   extractVoiceprint,
@@ -20,8 +23,9 @@ const STORAGE_KEYS = {
 };
 
 const defaultSettings = {
-  asrProvider: 'gemini',
+  asrProvider: 'gemini-flash',
   llmProvider: 'gemini-flash',
+  asrLanguage: 'auto',
   geminiKey: '',
   openaiKey: '',
   deepseekKey: '',
@@ -31,7 +35,7 @@ const defaultSettings = {
 };
 
 let settings = loadJSON(STORAGE_KEYS.settings, defaultSettings);
-let voiceprintProfile = loadJSON(STORAGE_KEYS.voiceprint, null); // { vector: number[], sampleCount: number }
+let voiceprintProfile = loadJSON(STORAGE_KEYS.voiceprint, null); // { vector, sampleCount, refAudioB64? }
 
 let transcripts = []; // { id, ts, speaker: 'other'|'me', score, text, pending }
 let isListening = false;
@@ -45,13 +49,15 @@ let processorNode = null;
 let sourceNode = null;
 
 // VAD Segmentation State
+let preRollChunks = []; // Keep last ~0.5s before speech trigger so word starts are never cut off
+const MAX_PREROLL_CHUNKS = 6;
 let speechChunks = [];
 let speechActive = false;
 let speechStartMs = 0;
 let lastVoiceMs = 0;
-const VAD_ENERGY_THRESHOLD = 0.015;
-const MIN_SPEECH_MS = 650;
-const MAX_SPEECH_MS = 12000;
+const VAD_ENERGY_THRESHOLD = 0.012;
+const MIN_SPEECH_MS = 550;
+const MAX_SPEECH_MS = 14000;
 const CONTEXT_WINDOW_MS = 180000; // keep recent 3 minutes for copilot
 
 // Enrollment Buffer
@@ -147,8 +153,11 @@ function updateBadges() {
   modelBadge.textContent = modelLabels[settings.llmProvider] || settings.llmProvider;
 
   if (voiceprintProfile && voiceprintProfile.vector) {
-    vpBadge.textContent = `已录声纹 (${voiceprintProfile.sampleCount}次)`;
-    enrollStatus.textContent = `当前状态：已录入（${voiceprintProfile.sampleCount} 次样本）`;
+    const modeTag = voiceprintProfile.refAudioB64 ? 'AI声纹+本地' : '仅本地';
+    vpBadge.textContent = `已录声纹 (${modeTag})`;
+    enrollStatus.textContent = voiceprintProfile.refAudioB64
+      ? `当前状态：已录入（${voiceprintProfile.sampleCount} 次样本 · 已启用 Gemini 神经网络声纹比对）`
+      : `当前状态：已录入旧版声纹，建议重录一次 10 秒以启用 AI 高精度声纹比对`;
   } else {
     vpBadge.textContent = '声纹未录入';
     enrollStatus.textContent = '当前状态：未录入（默认全部标为“别人”）';
@@ -190,11 +199,12 @@ async function ensureMicStream() {
     throw new Error('当前浏览器无法调用麦克风，请确认是通过 HTTPS 或 localhost 打开。');
   }
   if (!mediaStream) {
+    // Disable phone-call echoCancellation/noiseSuppression so room voices and vocal timbre stay clear
     mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
+        echoCancellation: false,
+        noiseSuppression: false,
         autoGainControl: true,
       },
     });
@@ -257,7 +267,9 @@ function handleAudioProcess(event) {
     if (!speechActive) {
       speechActive = true;
       speechStartMs = now;
-      speechChunks = [];
+      // Prepend pre-roll buffer so initial consonants/syllables are never chopped
+      speechChunks = [...preRollChunks];
+      preRollChunks = [];
       statusPill.textContent = '检测到人声…';
     }
     lastVoiceMs = now;
@@ -273,29 +285,35 @@ function handleAudioProcess(event) {
     if (now - lastVoiceMs >= silenceMs) {
       flushSpeechSegment();
     }
+  } else {
+    preRollChunks.push(samples16k);
+    if (preRollChunks.length > MAX_PREROLL_CHUNKS) {
+      preRollChunks.shift();
+    }
   }
 }
 
 function flushSpeechSegment() {
   if (!speechActive || speechChunks.length === 0) return;
   const durationMs = Date.now() - speechStartMs;
-  const segment = concatFloat32(speechChunks);
+  const rawSegment = concatFloat32(speechChunks);
   speechActive = false;
   speechChunks = [];
   statusPill.textContent = isListening ? '监听中…' : '已暂停';
 
   if (durationMs < MIN_SPEECH_MS) return;
 
-  // 1. Local MFCC voiceprint check: "me" vs "other"
-  let speaker = 'other';
-  let score = 0;
+  // Clean & normalize room audio (80Hz high-pass + peak normalization) for much sharper ASR
+  const segment = normalizeAudio(highPassFilter(rawSegment, TARGET_SAMPLE_RATE));
+
+  // 1. Fast local MFCC fallback estimate
+  let localSpeaker = 'other';
+  let localScore = 0;
   if (voiceprintProfile && voiceprintProfile.vector) {
     const vp = extractVoiceprint(segment);
     if (vp) {
-      score = compareVoiceprints(vp.vector, voiceprintProfile.vector);
-      speaker = score >= Number(settings.vpThreshold) ? 'me' : 'other';
-      vpBadge.textContent = `声纹 ${Math.round(score * 100)}% → ${speaker === 'me' ? '我' : '别人'}`;
-      statusDot.className = `brand-dot ${speaker === 'me' ? 'me' : 'listening'}`;
+      localScore = compareVoiceprints(vp.vector, voiceprintProfile.vector);
+      localSpeaker = localScore >= Number(settings.vpThreshold) ? 'me' : 'other';
     }
   }
 
@@ -303,23 +321,31 @@ function flushSpeechSegment() {
   const item = {
     id: `utt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     ts: Date.now(),
-    speaker,
-    score,
+    speaker: localSpeaker,
+    score: localScore,
     text: '转写中…',
     pending: true,
   };
   transcripts.push(item);
   renderTranscripts();
 
-  // 3. Send 16kHz WAV to ASR (Gemini or OpenAI Whisper)
+  // 3. Send cleaned 16kHz WAV to ASR (+ Gemini neural voiceprint verification when enrolled)
   const wavBuf = encodeWAV(segment, TARGET_SAMPLE_RATE);
   transcribeAudio(wavBuf)
-    .then((text) => {
-      const cleaned = (text || '').trim();
+    .then((result) => {
+      const cleaned = (result.text || '').trim();
       if (!cleaned || cleaned === '[静音]' || cleaned.length < 2) {
         transcripts = transcripts.filter((u) => u.id !== item.id);
       } else {
         item.text = cleaned;
+        if (result.speaker === 'me' || result.speaker === 'other') {
+          item.speaker = result.speaker;
+          if (typeof result.confidence === 'number') {
+            item.score = result.confidence / 100;
+          }
+          vpBadge.textContent = `AI声纹 ${Math.round(item.score * 100)}% → ${item.speaker === 'me' ? '我' : '别人'}`;
+          statusDot.className = `brand-dot ${item.speaker === 'me' ? 'me' : 'listening'}`;
+        }
         item.pending = false;
       }
       renderTranscripts();
@@ -376,18 +402,26 @@ function finishEnrollment(resumeListening) {
   const allSamples = concatFloat32(enrollChunks);
   enrollChunks = [];
 
-  const vp = extractVoiceprint(allSamples, 0.008);
+  const cleanedSamples = normalizeAudio(highPassFilter(allSamples, TARGET_SAMPLE_RATE));
+  const vp = extractVoiceprint(cleanedSamples, 0.01);
   if (!vp || vp.activeFrames < 25) {
     showToast('有效人声太短，请靠近麦克风重试', 3500);
   } else {
-    voiceprintProfile = mergeVoiceprints(
+    const merged = mergeVoiceprints(
       voiceprintProfile?.vector || null,
       voiceprintProfile?.sampleCount || 0,
       vp.vector
     );
+    // Save a clean 5-second normalized WAV reference clip for Gemini neural speaker comparison
+    const refClip = extractBestVoicedClip(allSamples, 5, TARGET_SAMPLE_RATE);
+    const refAudioB64 = arrayBufferToBase64(encodeWAV(refClip, TARGET_SAMPLE_RATE));
+    voiceprintProfile = {
+      ...merged,
+      refAudioB64,
+    };
     saveJSON(STORAGE_KEYS.voiceprint, voiceprintProfile);
     updateBadges();
-    showToast(`声纹录入成功！（共 ${vp.activeFrames} 帧特征）`);
+    showToast('声纹录入成功！已启用 AI 神经网络声纹比对');
   }
 
   if (resumeListening) {
@@ -472,6 +506,9 @@ async function transcribeAudio(wavBuffer) {
     const form = new FormData();
     form.append('file', blob, 'segment.wav');
     form.append('model', 'whisper-1');
+    if (settings.meetingContext) {
+      form.append('prompt', settings.meetingContext);
+    }
     const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
       method: 'POST',
       headers: { Authorization: `Bearer ${settings.openaiKey}` },
@@ -482,36 +519,101 @@ async function transcribeAudio(wavBuffer) {
       throw new Error(`OpenAI ASR ${res.status}: ${errText.slice(0, 160)}`);
     }
     const data = await res.json();
-    return data.text || '';
+    return { text: data.text || '', speaker: null, confidence: null };
   }
 
-  // Default: Gemini 3.5 Flash-Lite multimodal audio transcription
+  // Gemini multimodal audio transcription + native neural voiceprint verification
   const b64 = arrayBufferToBase64(wavBuffer);
+  const asrModel =
+    settings.asrProvider === 'gemini-lite' ? 'gemini-3.5-flash-lite' : 'gemini-3.5-flash';
+
+  const langHintMap = {
+    auto: '语言可能是普通话、粤语或中英混杂，请按原语言忠实转写（粤语保留自然粤语用词，普通话用简体中文）。',
+    yue: '现场主要讲粤语（夹杂英文专业名词），请按自然粤语忠实转写。',
+    zh: '现场主要讲普通话（夹杂英文专业名词），请用简体中文忠实转写。',
+  };
+  const langHint = langHintMap[settings.asrLanguage] || langHintMap.auto;
+  const ctxHint = settings.meetingContext
+    ? `会议背景与行业词汇参考：${settings.meetingContext}。`
+    : '';
+
+  const hasRefAudio = Boolean(voiceprintProfile && voiceprintProfile.refAudioB64);
+  const parts = [];
+
+  if (hasRefAudio) {
+    parts.push({
+      text: `你将听到两段音频：
+【音频1】是用户「我」的声纹参考样本。
+【音频2】是会议现场刚刚录到的一段语音。
+
+请你同时完成两件事：
+1. 仔细比对【音频2】与【音频1】的说话人音色、声带特征和口音，判断【音频2】是不是同一个人（「我」="me"，其他人="other"），给出0-100的把握度。
+2. 精确逐字转写【音频2】的内容（不要转写音频1）。${langHint}${ctxHint}保留所有专业名词与英文缩写。如果【音频2】只有杂音或无人声，text 返回 "[静音]"。
+
+请严格只输出一行 JSON（不要 markdown 代码块）：
+{"speaker":"me或other","confidence":85,"text":"音频2的逐字转写"}`,
+    });
+    parts.push({
+      inlineData: { mimeType: 'audio/wav', data: voiceprintProfile.refAudioB64 },
+    });
+    parts.push({
+      inlineData: { mimeType: 'audio/wav', data: b64 },
+    });
+  } else {
+    parts.push({
+      text: `请精确逐字转写这段会议录音。${langHint}${ctxHint}保留所有专业名词与英文缩写，不要解释、不要加前缀。如果只有噪音或无人声，只回复 [静音]。`,
+    });
+    parts.push({
+      inlineData: { mimeType: 'audio/wav', data: b64 },
+    });
+  }
+
   const body = {
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          {
-            text:
-              '请忠实逐字转写这段会议录音（可能是普通话、粤语或中英混杂）。保留所有专业名词与英文缩写，不要解释、不要加前缀。如果只有噪音或无人声，请只回复 [静音]。',
-          },
-          {
-            inlineData: {
-              mimeType: 'audio/wav',
-              data: b64,
-            },
-          },
-        ],
-      },
-    ],
+    contents: [{ role: 'user', parts }],
     generationConfig: {
       temperature: 0.0,
-      maxOutputTokens: 256,
+      maxOutputTokens: 320,
     },
   };
-  const data = await callGeminiGenerateContent('gemini-3.5-flash-lite', body);
-  return data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+
+  let data;
+  try {
+    data = await callGeminiGenerateContent(asrModel, body);
+  } catch (err) {
+    // Fallback to flash-lite if gemini-3.5-flash is unavailable on this key
+    if (asrModel !== 'gemini-3.5-flash-lite' && /404|not found|no longer available/i.test(err.message)) {
+      data = await callGeminiGenerateContent('gemini-3.5-flash-lite', body);
+    } else {
+      throw err;
+    }
+  }
+
+  const rawText = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+  if (!hasRefAudio) {
+    return { text: rawText, speaker: null, confidence: null };
+  }
+
+  const cleaned = rawText
+    .trim()
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+  const s = cleaned.indexOf('{');
+  const e = cleaned.lastIndexOf('}');
+  if (s !== -1 && e > s) {
+    try {
+      const obj = JSON.parse(cleaned.slice(s, e + 1));
+      return {
+        text: obj.text || '',
+        speaker: obj.speaker === 'me' ? 'me' : 'other',
+        confidence: Number(obj.confidence) || 80,
+      };
+    } catch {
+      // fallback to raw text
+    }
+  }
+  return { text: rawText, speaker: null, confidence: null };
 }
 
 // ============================================================
@@ -812,7 +914,7 @@ function prependCueCard(cue, sources = []) {
 
 btnListen.addEventListener('click', async () => {
   if (!isListening) {
-    if (settings.asrProvider === 'gemini' && !settings.geminiKey) {
+    if (settings.asrProvider !== 'openai' && !settings.geminiKey) {
       showToast('请先在设置里填写 Gemini API Key', 3000);
       openSettings();
       return;
@@ -926,7 +1028,10 @@ vpThreshold.addEventListener('input', () => {
 
 // Settings Modal
 function openSettings() {
+  // Migrate legacy 'gemini' value to 'gemini-flash'
+  if (settings.asrProvider === 'gemini') settings.asrProvider = 'gemini-flash';
   $('asrProvider').value = settings.asrProvider;
+  $('asrLanguage').value = settings.asrLanguage || 'auto';
   $('llmProvider').value = settings.llmProvider;
   $('geminiKey').value = settings.geminiKey;
   $('openaiKey').value = settings.openaiKey;
@@ -940,6 +1045,7 @@ btnSettings.addEventListener('click', openSettings);
 btnCloseSettings.addEventListener('click', () => settingsModal.classList.remove('open'));
 btnSaveSettings.addEventListener('click', () => {
   settings.asrProvider = $('asrProvider').value;
+  settings.asrLanguage = $('asrLanguage').value;
   settings.llmProvider = $('llmProvider').value;
   settings.geminiKey = $('geminiKey').value.trim();
   settings.openaiKey = $('openaiKey').value.trim();

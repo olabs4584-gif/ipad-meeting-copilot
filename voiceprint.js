@@ -58,6 +58,70 @@ export function concatFloat32(chunks) {
 }
 
 /**
+ * Simple 1st-order high-pass filter (~80Hz at 16kHz) to remove desk rumble and AC hum.
+ */
+export function highPassFilter(samples, sampleRate = TARGET_SAMPLE_RATE, cutoffHz = 80) {
+  if (!samples || samples.length === 0) return samples;
+  const rc = 1 / (2 * Math.PI * cutoffHz);
+  const dt = 1 / sampleRate;
+  const alpha = rc / (rc + dt);
+  const out = new Float32Array(samples.length);
+  out[0] = samples[0];
+  for (let i = 1; i < samples.length; i++) {
+    out[i] = alpha * (out[i - 1] + samples[i] - samples[i - 1]);
+  }
+  return out;
+}
+
+/**
+ * Peak-normalize audio to targetPeak (default 0.75 = -2.5 dBFS) with maxGain cap
+ * so quiet room voices become crystal clear without amplifying pure silence.
+ */
+export function normalizeAudio(samples, targetPeak = 0.75, maxGain = 10) {
+  if (!samples || samples.length === 0) return samples;
+  let peak = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const a = Math.abs(samples[i]);
+    if (a > peak) peak = a;
+  }
+  if (peak < 0.004) return samples;
+  const gain = Math.min(maxGain, targetPeak / peak);
+  const out = new Float32Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    out[i] = Math.max(-1, Math.min(1, samples[i] * gain));
+  }
+  return out;
+}
+
+/**
+ * Extract the cleanest voiced clip up to maxSeconds (default 5s) from enrollment audio,
+ * stripping leading/trailing silence and normalizing volume for Gemini reference comparison.
+ */
+export function extractBestVoicedClip(samples16k, maxSeconds = 5, sampleRate = TARGET_SAMPLE_RATE) {
+  const cleaned = normalizeAudio(highPassFilter(samples16k, sampleRate));
+  const frameLen = Math.floor(sampleRate * 0.05); // 50ms frames
+  let firstActive = 0;
+  let lastActive = cleaned.length;
+
+  for (let i = 0; i + frameLen <= cleaned.length; i += frameLen) {
+    if (computeRMS(cleaned.subarray(i, i + frameLen)) > 0.04) {
+      firstActive = Math.max(0, i - frameLen * 2);
+      break;
+    }
+  }
+  for (let i = cleaned.length - frameLen; i >= firstActive; i -= frameLen) {
+    if (computeRMS(cleaned.subarray(i, i + frameLen)) > 0.04) {
+      lastActive = Math.min(cleaned.length, i + frameLen * 3);
+      break;
+    }
+  }
+
+  const maxSamples = Math.floor(maxSeconds * sampleRate);
+  const sliced = cleaned.subarray(firstActive, Math.min(lastActive, firstActive + maxSamples));
+  return sliced.length >= sampleRate ? sliced : cleaned.subarray(0, Math.min(cleaned.length, maxSamples));
+}
+
+/**
  * Encode 16kHz mono Float32 PCM samples into a standard WAV ArrayBuffer.
  */
 export function encodeWAV(samples, sampleRate = TARGET_SAMPLE_RATE) {
