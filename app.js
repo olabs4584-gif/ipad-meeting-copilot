@@ -958,6 +958,7 @@ const testResult = $('testResult');
 if (btnTestGemini) {
   btnTestGemini.addEventListener('click', async () => {
     settings.geminiKey = $('geminiKey').value.trim();
+    saveJSON(STORAGE_KEYS.settings, settings);
     cachedGeminiEndpointMode = null;
     if (!settings.geminiKey) {
       testResult.textContent = '请先粘贴 Gemini API Key';
