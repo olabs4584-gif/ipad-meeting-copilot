@@ -138,8 +138,8 @@ function escapeHtml(str) {
 
 function updateBadges() {
   const modelLabels = {
-    'gemini-flash': 'Gemini 2.5 Flash · 联网',
-    'gemini-pro': 'Gemini 2.5 Pro · 联网',
+    'gemini-flash': 'Gemini 3.5 Flash-Lite · 联网',
+    'gemini-pro': 'Gemini 3.5 Flash · 联网',
     'openai-mini': 'OpenAI GPT-4o-mini',
     'openai-4o': 'OpenAI GPT-4o',
     deepseek: 'DeepSeek Chat',
@@ -485,7 +485,7 @@ async function transcribeAudio(wavBuffer) {
     return data.text || '';
   }
 
-  // Default: Gemini 2.5 Flash multimodal audio transcription
+  // Default: Gemini 3.5 Flash-Lite multimodal audio transcription
   const b64 = arrayBufferToBase64(wavBuffer);
   const body = {
     contents: [
@@ -510,7 +510,7 @@ async function transcribeAudio(wavBuffer) {
       maxOutputTokens: 256,
     },
   };
-  const data = await callGeminiGenerateContent('gemini-2.5-flash', body);
+  const data = await callGeminiGenerateContent('gemini-3.5-flash-lite', body);
   return data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
 }
 
@@ -549,7 +549,7 @@ async function queryCopilot(targetContext, manualTopic) {
   const provider = settings.llmProvider;
 
   if (provider === 'gemini-flash' || provider === 'gemini-pro') {
-    const model = provider === 'gemini-pro' ? 'gemini-2.5-pro' : 'gemini-2.5-flash';
+    const model = provider === 'gemini-pro' ? 'gemini-3.5-flash' : 'gemini-3.5-flash-lite';
     const body = {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       tools: [{ google_search: {} }], // Live web search grounding!
@@ -966,7 +966,7 @@ if (btnTestGemini) {
     btnTestGemini.disabled = true;
     testResult.textContent = '正在测试连通性…';
     try {
-      const data = await callGeminiGenerateContent('gemini-2.5-flash', {
+      const data = await callGeminiGenerateContent('gemini-3.5-flash-lite', {
         contents: [{ role: 'user', parts: [{ text: '回复OK' }] }],
         generationConfig: { maxOutputTokens: 16 },
       });

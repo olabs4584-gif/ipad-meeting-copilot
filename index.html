@@ -11,7 +11,7 @@
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="icon.svg" />
-  <link rel="stylesheet" href="styles.css?v=2" />
+  <link rel="stylesheet" href="styles.css?v=3" />
 </head>
 <body>
   <!-- Top Navigation -->
@@ -66,7 +66,7 @@
       <div class="pane-header">
         <div class="pane-title">
           <span>⚡ 实时提词卡</span>
-          <span id="modelBadge" class="status-pill">Gemini 2.5 Flash</span>
+          <span id="modelBadge" class="status-pill">Gemini 3.5 Flash-Lite</span>
         </div>
         <button id="btnClearCards" class="mini-btn">清空卡片</button>
       </div>
@@ -134,7 +134,7 @@
       <div class="field">
         <label for="asrProvider">语音转写引擎（负责听懂现场说话）</label>
         <select id="asrProvider">
-          <option value="gemini">Gemini 2.5 Flash 音频直出（推荐：粤语/普通话/中英混杂强）</option>
+          <option value="gemini">Gemini 3.5 Flash-Lite 音频直出（推荐：粤语/普通话/中英混杂强）</option>
           <option value="openai">OpenAI Whisper (whisper-1)</option>
         </select>
       </div>
@@ -142,8 +142,8 @@
       <div class="field">
         <label for="llmProvider">提词解答模型（负责查资料与写回应话术）</label>
         <select id="llmProvider">
-          <option value="gemini-flash">Gemini 2.5 Flash（默认开启 Google 实时联网搜索）</option>
-          <option value="gemini-pro">Gemini 2.5 Pro（深度推理 + Google 联网搜索）</option>
+          <option value="gemini-flash">Gemini 3.5 Flash-Lite（默认开启 Google 实时联网搜索）</option>
+          <option value="gemini-pro">Gemini 3.5 Flash（更强推理 + Google 联网搜索）</option>
           <option value="openai-mini">OpenAI GPT-4o-mini（极速）</option>
           <option value="openai-4o">OpenAI GPT-4o</option>
           <option value="deepseek">DeepSeek Chat (deepseek-chat)</option>
@@ -192,6 +192,6 @@
 
   <div id="toast" class="toast"></div>
 
-  <script type="module" src="app.js?v=2"></script>
+  <script type="module" src="app.js?v=3"></script>
 </body>
 </html>
