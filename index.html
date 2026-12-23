@@ -1,207 +1,63 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="会议助手" />
-  <meta name="theme-color" content="#0b101b" />
-  <title>会议实时提词助手 · iPad mini</title>
-  <link rel="manifest" href="manifest.json" />
-  <link rel="icon" href="icon.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="icon.svg" />
-  <link rel="stylesheet" href="styles.css?v=9" />
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="聊天提词板">
+  <title>聊天提词板</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="styles.css?v=10">
 </head>
 <body>
-  <!-- Top Navigation -->
-  <header class="topbar">
-    <div class="brand">
-      <span id="statusDot" class="brand-dot"></span>
-      <h1>会议实时提词助手</h1>
-      <span id="statusPill" class="status-pill">未开始监听</span>
-    </div>
-    <div class="topbar-actions">
-      <button id="btnEnroll" class="btn" title="录制10秒自己的声纹，用于区分我和别人">🎙️ 录声纹</button>
-      <button id="btnSettings" class="btn" title="配置 Gemini / OpenAI / DeepSeek API">⚙️ 设置</button>
-      <button id="btnListen" class="btn btn-primary">▶ 开始监听</button>
-    </div>
+  <header>
+    <h1>聊天提词板</h1>
+    <button class="pill" id="open">设置</button>
   </header>
+  <main id="cards" aria-live="polite"></main>
+  <div class="meter" aria-hidden="true"><div id="level"></div></div>
+  <section id="heard" aria-label="听到的话"></section>
+  <footer>
+    <p id="msg" role="status"></p>
+    <div><button class="pill" id="stop" hidden>停止听</button><span id="state"></span></div>
+    <button id="go">开始听</button>
+    <form id="ask"><input id="q" placeholder="打字查词" aria-label="打字查词" autocomplete="off" enterkeyhint="search"></form>
+  </footer>
 
-  <!-- Main Workspace -->
-  <main class="workspace">
-    <!-- Left Pane: Live Transcript & Speaker Diarization -->
-    <section class="pane">
-      <div class="pane-header">
-        <div class="pane-title">
-          <span>🗣️ 现场对话流</span>
-          <span id="uttCount" class="status-pill">0 条</span>
-        </div>
-        <div style="display:flex; gap:6px;">
-          <button id="btnFlushNow" class="mini-btn" title="立刻切分并转写当前正在说的话">立刻转写</button>
-          <button id="btnClearLog" class="mini-btn" title="清空当前会议记录">清空</button>
-        </div>
-      </div>
-
-      <div class="meter-row">
-        <span>收音</span>
-        <div class="level-bar-wrap">
-          <div id="levelBar" class="level-bar"></div>
-        </div>
-        <span id="vpBadge" class="vp-badge">声纹未录入</span>
-      </div>
-
-      <div id="transcriptList" class="transcript-list">
-        <div class="empty-hint">
-          <strong>使用三步走：</strong><br />
-          1. 点右上角 <strong>⚙️ 设置</strong> 填入 Gemini / OpenAI / DeepSeek Key<br />
-          2. 点 <strong>🎙️ 录声纹</strong> 朗读 10 秒，让助手记住你的声音<br />
-          3. 点 <strong>▶ 开始监听</strong>，别人提到陌生词时点右侧大按钮即可
-        </div>
-      </div>
-    </section>
-
-    <!-- Right Pane: Instant Copilot Cue Cards -->
-    <section class="pane">
-      <div class="pane-header">
-        <div class="pane-title">
-          <span>⚡ 实时提词卡</span>
-          <span id="modelBadge" class="status-pill">Gemini 3.5 Flash-Lite</span>
-        </div>
-        <button id="btnClearCards" class="mini-btn">清空卡片</button>
-      </div>
-
-      <div id="copilotBody" class="copilot-body">
-        <div class="empty-hint">
-          别人提到你不熟悉的专业名词、技术方案或话题时：<br />
-          点下方 <strong>「⚡ 帮我查 / 怎么回」</strong>（或按蓝牙键盘空格键），<br />
-          系统会自动抓刚才<strong>别人说的话</strong>，几秒内给出解释和回应话术。
-        </div>
-      </div>
-
-      <div class="trigger-dock">
-        <div class="quick-input-row">
-          <input id="quickTopicInput" class="quick-input" type="text" placeholder="可选：直接输入听到的关键词（留空则自动抓刚才别人说的话）" />
-        </div>
-        <button id="btnTrigger" class="big-trigger-btn">
-          <span>⚡ 帮我查 / 怎么回</span>
-        </button>
-      </div>
-    </section>
-  </main>
-
-  <!-- Voiceprint Enrollment Modal -->
-  <div id="enrollModal" class="modal-backdrop">
-    <div class="modal">
-      <div class="modal-header">
-        <h2>🎙️ 录入我的声纹（10 秒）</h2>
-        <button id="btnCloseEnroll" class="mini-btn">关闭</button>
-      </div>
-
-      <div class="enroll-prompt">
-        请用平时开会的正常音量和语速，朗读下面这段话（普通话或粤语皆可）：<br /><br />
-        <strong>“大家好，今天我们主要讨论一下项目进度、技术方案和下一步的落地计划。如果过程中有需要确认的细节和专业问题，我们随时沟通对齐。”</strong>
-      </div>
-
-      <div class="progress-wrap">
-        <div id="enrollProgress" class="progress-fill"></div>
-      </div>
-
-      <div class="row-between">
-        <span id="enrollStatus" class="status-pill">当前状态：未录入</span>
-        <div style="display:flex; gap:8px;">
-          <button id="btnClearVP" class="btn btn-danger">清除声纹</button>
-          <button id="btnStartEnroll" class="btn btn-primary">开始录制 10 秒</button>
-        </div>
-      </div>
-
-      <div class="field">
-        <label for="vpThreshold">判定为「我」的相似度阈值：<span id="vpThresholdVal">0.70</span></label>
-        <input id="vpThreshold" type="range" min="0.55" max="0.95" step="0.01" value="0.70" />
-        <small>如果别人说话常被误判为「我」，把阈值调高；如果你自己说话常被误判为「别人」，把阈值调低。</small>
-      </div>
-    </div>
-  </div>
-
-  <!-- Settings Modal -->
-  <div id="settingsModal" class="modal-backdrop">
-    <div class="modal">
-      <div class="modal-header">
-        <h2>⚙️ 模型与 API 设置</h2>
-        <button id="btnCloseSettings" class="mini-btn">关闭</button>
-      </div>
-
-      <div class="field">
-        <label for="asrProvider">语音转写与声纹引擎（负责听懂现场说话 + 分辨我和别人）</label>
-        <select id="asrProvider">
-          <option value="gemini-lite">Gemini 3.5 Flash-Lite（推荐：极速稳连 + AI 声纹比对）</option>
-          <option value="gemini-flash">Gemini 3.5 Flash（高精度，稍慢）</option>
-          <option value="openai">OpenAI Whisper (whisper-1)</option>
-        </select>
-      </div>
-
-      <div class="field">
-        <label for="asrLanguage">现场主要语言（指定语言可大幅提升转写准确率）</label>
-        <select id="asrLanguage">
-          <option value="auto">自动识别（粤语 / 普通话 / 英文混杂）</option>
-          <option value="zh">普通话为主（+ 英文专业词）</option>
-          <option value="yue">粤语为主（+ 英文专业词）</option>
-        </select>
-      </div>
-
-      <div class="field">
-        <label for="llmProvider">提词解答模型（负责查资料与写回应话术）</label>
-        <select id="llmProvider">
-          <option value="gemini-flash">Gemini 3.5 Flash-Lite（默认开启 Google 实时联网搜索）</option>
-          <option value="gemini-pro">Gemini 3.5 Flash（更强推理 + Google 联网搜索）</option>
-          <option value="openai-mini">OpenAI GPT-4o-mini（极速）</option>
-          <option value="openai-4o">OpenAI GPT-4o</option>
-          <option value="deepseek">DeepSeek Chat (deepseek-chat)</option>
-        </select>
-      </div>
-
-      <div class="field">
-        <label for="geminiKey">Gemini API Key（支持 AIza... 或新版 AQ....）</label>
-        <div style="display:flex; gap:8px;">
-          <input id="geminiKey" type="password" placeholder="AQ.... 或 AIza..." autocomplete="off" style="flex:1;" />
-          <button id="btnTestGemini" class="btn" type="button">🔌 测试</button>
-        </div>
-        <small id="testResult"></small>
-      </div>
-
-      <div class="field">
-        <label for="openaiKey">OpenAI API Key</label>
-        <input id="openaiKey" type="password" placeholder="sk-..." autocomplete="off" />
-      </div>
-
-      <div class="field">
-        <label for="deepseekKey">DeepSeek API Key</label>
-        <input id="deepseekKey" type="password" placeholder="sk-..." autocomplete="off" />
-      </div>
-
-      <div class="field">
-        <label for="meetingContext">会议背景备注（可选，帮 AI 更精准理解行话）</label>
-        <input id="meetingContext" type="text" placeholder="例如：建筑室内设计评审会 / 金融合规讨论 / 硬件供应链沟通" />
-      </div>
-
-      <div class="field">
-        <label for="vadSilenceMs">停顿多久自动分句转写（毫秒）</label>
-        <select id="vadSilenceMs">
-          <option value="900">0.9 秒（极快响应）</option>
-          <option value="1200" selected>1.2 秒（均衡推荐）</option>
-          <option value="1600">1.6 秒（长句更完整）</option>
-        </select>
-      </div>
-
-      <div class="row-between">
-        <small>所有 Key 仅保存在本机浏览器 localStorage。</small>
-        <button id="btnSaveSettings" class="btn btn-primary">保存设置</button>
-      </div>
-    </div>
-  </div>
-
-  <div id="toast" class="toast"></div>
-
-  <script type="module" src="app.js?v=9"></script>
+  <dialog id="settings" aria-labelledby="st">
+    <form id="form">
+      <h2 id="st">设置</h2>
+      <label>Gemini API Key
+        <span class="pair"><input id="geminiKey" type="password" autocomplete="off"><button type="button" class="pill" id="tryKey">测试</button></span>
+      </label>
+      <p id="test" role="status"></p>
+      <label>说话的语言
+        <select id="asrLanguage"><option value="auto">自动，可混用多种语言</option><option value="zh">普通话为主</option><option value="yue">粤语为主</option><option value="en">英语为主</option></select>
+      </label>
+      <label>转写模型
+        <select id="asrProvider"><option value="gemini-lite">Gemini 3.5 Flash-Lite，较快</option><option value="gemini-flash">Gemini 3.5 Flash，听不准时换这个</option><option value="openai">OpenAI Whisper</option></select>
+      </label>
+      <label>解释模型
+        <select id="llmProvider"><option value="gemini-flash">Gemini 3.5 Flash-Lite，联网搜索</option><option value="gemini-pro">Gemini 3.5 Flash，联网搜索</option><option value="openai-mini">GPT-4o mini，不联网</option><option value="openai-4o">GPT-4o，不联网</option><option value="deepseek">DeepSeek，不联网</option></select>
+      </label>
+      <label>停顿多久算一段
+        <select id="vadSilenceMs"><option value="900">0.9 秒</option><option value="1200">1.2 秒</option><option value="1600">1.6 秒</option></select>
+      </label>
+      <label>常聊的话题，可以不填
+        <input id="meetingContext" placeholder="例如：创业、投资、室内设计" autocomplete="off">
+      </label>
+      <label>OpenAI API Key，选了它才需要
+        <input id="openaiKey" type="password" autocomplete="off">
+      </label>
+      <label>DeepSeek API Key，选了它才需要
+        <input id="deepseekKey" type="password" autocomplete="off">
+      </label>
+      <p class="small">Key 只存在这台设备的浏览器里。</p>
+      <div class="row"><button class="pill main">保存</button><button type="button" class="pill" id="close">取消</button></div>
+    </form>
+  </dialog>
+  <script type="module" src="app.js?v=10"></script>
 </body>
 </html>

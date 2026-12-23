@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Local HTTPS server for iPad mini Meeting Copilot.
+Local HTTPS server for 聊天提词板 (iPad).
 Safari on iPadOS requires HTTPS (except localhost) for microphone access.
 This script auto-generates a local self-signed certificate and serves the PWA over HTTPS.
 """
@@ -74,7 +74,7 @@ def main():
     httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
 
     print("\n========================================================")
-    print("🎙️  iPad mini 会议实时提词助手已启动 (HTTPS)")
+    print("🎙️  聊天提词板已启动 (HTTPS)")
     print("========================================================")
     print(f"• 本机 Mac 打开：  https://127.0.0.1:{PORT}")
     print(f"• iPad mini 打开： https://{lan_ip}:{PORT}")
