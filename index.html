@@ -116,8 +116,8 @@
       </div>
 
       <div class="field">
-        <label for="vpThreshold">判定为「我」的相似度阈值：<span id="vpThresholdVal">0.78</span></label>
-        <input id="vpThreshold" type="range" min="0.55" max="0.95" step="0.01" value="0.78" />
+        <label for="vpThreshold">判定为「我」的相似度阈值：<span id="vpThresholdVal">0.70</span></label>
+        <input id="vpThreshold" type="range" min="0.55" max="0.95" step="0.01" value="0.70" />
         <small>如果别人说话常被误判为「我」，把阈值调高；如果你自己说话常被误判为「别人」，把阈值调低。</small>
       </div>
     </div>
@@ -151,8 +151,12 @@
       </div>
 
       <div class="field">
-        <label for="geminiKey">Gemini API Key</label>
-        <input id="geminiKey" type="password" placeholder="AIza..." autocomplete="off" />
+        <label for="geminiKey">Gemini API Key（支持 AIza... 或新版 AQ....）</label>
+        <div style="display:flex; gap:8px;">
+          <input id="geminiKey" type="password" placeholder="AQ.... 或 AIza..." autocomplete="off" style="flex:1;" />
+          <button id="btnTestGemini" class="btn" type="button">🔌 测试</button>
+        </div>
+        <small id="testResult"></small>
       </div>
 
       <div class="field">

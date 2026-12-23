@@ -27,7 +27,7 @@ const defaultSettings = {
   deepseekKey: '',
   meetingContext: '',
   vadSilenceMs: 1200,
-  vpThreshold: 0.78,
+  vpThreshold: 0.70,
 };
 
 let settings = loadJSON(STORAGE_KEYS.settings, defaultSettings);
@@ -402,6 +402,66 @@ function finishEnrollment(resumeListening) {
 // ASR Providers (Gemini 2.5 Flash Audio & OpenAI Whisper)
 // ============================================================
 
+// Helper: Call Gemini API (auto-supports AI Studio & Vertex AI Express AQ. keys)
+let cachedGeminiEndpointMode = null; // 'aistudio' | 'vertex'
+
+async function callGeminiGenerateContent(model, payload) {
+  const apiKey = (settings.geminiKey || '').trim();
+  if (!apiKey) throw new Error('请先在设置中填写 Gemini API Key');
+
+  const tryEndpoint = async (mode) => {
+    const isVertex = mode === 'vertex';
+    const url = isVertex
+      ? `https://aiplatform.googleapis.com/v1/publishers/google/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`
+      : `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    const headers = { 'Content-Type': 'application/json' };
+    if (!isVertex) {
+      headers['x-goog-api-key'] = apiKey;
+    }
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      // keep raw text
+    }
+    return { ok: res.ok, status: res.status, text, json };
+  };
+
+  const firstMode = cachedGeminiEndpointMode || 'aistudio';
+  let result = await tryEndpoint(firstMode);
+
+  // If AI Studio rejects an AQ. key (e.g. Vertex AI Express Mode key), auto-fallback to Vertex AI endpoint
+  if (
+    !result.ok &&
+    firstMode === 'aistudio' &&
+    (result.status === 400 || result.status === 401 || result.status === 403)
+  ) {
+    const fallback = await tryEndpoint('vertex');
+    if (fallback.ok) {
+      cachedGeminiEndpointMode = 'vertex';
+      return fallback.json;
+    }
+    // If both failed, surface the clearer error message
+    const msgA = result.json?.error?.message || result.text.slice(0, 220);
+    const msgV = fallback.json?.error?.message || fallback.text.slice(0, 220);
+    throw new Error(`HTTP ${result.status}: ${msgA} | Vertex(${fallback.status}): ${msgV}`);
+  }
+
+  if (!result.ok) {
+    const msg = result.json?.error?.message || result.text.slice(0, 260);
+    throw new Error(`HTTP ${result.status}: ${msg}`);
+  }
+
+  cachedGeminiEndpointMode = firstMode;
+  return result.json;
+}
+
 async function transcribeAudio(wavBuffer) {
   if (settings.asrProvider === 'openai') {
     if (!settings.openaiKey) throw new Error('请先在设置中填写 OpenAI API Key');
@@ -416,29 +476,26 @@ async function transcribeAudio(wavBuffer) {
     });
     if (!res.ok) {
       const errText = await res.text();
-      throw new Error(`OpenAI ASR ${res.status}: ${errText.slice(0, 120)}`);
+      throw new Error(`OpenAI ASR ${res.status}: ${errText.slice(0, 160)}`);
     }
     const data = await res.json();
     return data.text || '';
   }
 
   // Default: Gemini 2.5 Flash multimodal audio transcription
-  if (!settings.geminiKey) throw new Error('请先在设置中填写 Gemini API Key');
   const b64 = arrayBufferToBase64(wavBuffer);
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
-    settings.geminiKey
-  )}`;
   const body = {
     contents: [
       {
+        role: 'user',
         parts: [
           {
             text:
               '请忠实逐字转写这段会议录音（可能是普通话、粤语或中英混杂）。保留所有专业名词与英文缩写，不要解释、不要加前缀。如果只有噪音或无人声，请只回复 [静音]。',
           },
           {
-            inline_data: {
-              mime_type: 'audio/wav',
+            inlineData: {
+              mimeType: 'audio/wav',
               data: b64,
             },
           },
@@ -450,16 +507,7 @@ async function transcribeAudio(wavBuffer) {
       maxOutputTokens: 256,
     },
   };
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini ASR ${res.status}: ${errText.slice(0, 120)}`);
-  }
-  const data = await res.json();
+  const data = await callGeminiGenerateContent('gemini-2.5-flash', body);
   return data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
 }
 
@@ -498,29 +546,16 @@ async function queryCopilot(targetContext, manualTopic) {
   const provider = settings.llmProvider;
 
   if (provider === 'gemini-flash' || provider === 'gemini-pro') {
-    if (!settings.geminiKey) throw new Error('请先在设置中填写 Gemini API Key');
     const model = provider === 'gemini-pro' ? 'gemini-2.5-pro' : 'gemini-2.5-flash';
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
-      settings.geminiKey
-    )}`;
     const body = {
-      contents: [{ parts: [{ text: prompt }] }],
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
       tools: [{ google_search: {} }], // Live web search grounding!
       generationConfig: {
         temperature: 0.3,
         maxOutputTokens: 1024,
       },
     };
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      const t = await res.text();
-      throw new Error(`Gemini ${res.status}: ${t.slice(0, 140)}`);
-    }
-    const data = await res.json();
+    const data = await callGeminiGenerateContent(model, body);
     const rawText =
       data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
     const chunks = data?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
@@ -908,11 +943,39 @@ btnSaveSettings.addEventListener('click', () => {
   settings.deepseekKey = $('deepseekKey').value.trim();
   settings.meetingContext = $('meetingContext').value.trim();
   settings.vadSilenceMs = Number($('vadSilenceMs').value) || 1200;
+  cachedGeminiEndpointMode = null;
   saveJSON(STORAGE_KEYS.settings, settings);
   updateBadges();
   settingsModal.classList.remove('open');
   showToast('设置已保存');
 });
+
+const btnTestGemini = $('btnTestGemini');
+const testResult = $('testResult');
+if (btnTestGemini) {
+  btnTestGemini.addEventListener('click', async () => {
+    settings.geminiKey = $('geminiKey').value.trim();
+    cachedGeminiEndpointMode = null;
+    if (!settings.geminiKey) {
+      testResult.textContent = '请先粘贴 Gemini API Key';
+      return;
+    }
+    btnTestGemini.disabled = true;
+    testResult.textContent = '正在测试连通性…';
+    try {
+      const data = await callGeminiGenerateContent('gemini-2.5-flash', {
+        contents: [{ role: 'user', parts: [{ text: '回复OK' }] }],
+        generationConfig: { maxOutputTokens: 16 },
+      });
+      const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || 'OK';
+      testResult.textContent = `✅ 连接成功（${cachedGeminiEndpointMode === 'vertex' ? 'Vertex AI' : 'AI Studio'}）：${reply.trim()}`;
+    } catch (err) {
+      testResult.textContent = `❌ ${err.message}`;
+    } finally {
+      btnTestGemini.disabled = false;
+    }
+  });
+}
 
 // Init
 updateBadges();
