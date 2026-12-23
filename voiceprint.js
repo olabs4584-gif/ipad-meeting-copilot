@@ -169,6 +169,44 @@ export function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
+/**
+ * Compact a 16kHz Float32 speech clip into a lightweight 8kHz PCM16 WAV (half the bytes,
+ * full 4kHz speech bandwidth — fast and reliable over iPad Wi-Fi/VPN).
+ */
+export function encodeCompactSpeechWAV(samples16k, maxSeconds = 10) {
+  const max16k = Math.floor(maxSeconds * TARGET_SAMPLE_RATE);
+  const trimmed = samples16k.length > max16k ? samples16k.subarray(0, max16k) : samples16k;
+  const samples8k = downsampleBuffer(trimmed, TARGET_SAMPLE_RATE, 8000);
+  return encodeWAV(samples8k, 8000);
+}
+
+/**
+ * Shrink an older large 16kHz WAV base64 string down to 8kHz 2.5s (~54KB base64)
+ * so existing enrolled users benefit immediately without re-recording.
+ */
+export function compactWavBase64IfLarge(b64, maxSeconds = 2.5) {
+  if (!b64 || b64.length <= 90000) return b64;
+  try {
+    const bin = atob(b64);
+    if (bin.length <= 44) return b64;
+    const buf = new ArrayBuffer(bin.length);
+    const u8 = new Uint8Array(buf);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    const view = new DataView(buf);
+    const sr = view.getUint32(24, true) || 16000;
+    const numSamples = Math.floor((bin.length - 44) / 2);
+    const f32 = new Float32Array(numSamples);
+    for (let i = 0; i < numSamples; i++) {
+      f32[i] = view.getInt16(44 + i * 2, true) / 32768;
+    }
+    const down8k = downsampleBuffer(f32, sr, 8000);
+    const cap = Math.min(down8k.length, Math.floor(maxSeconds * 8000));
+    return arrayBufferToBase64(encodeWAV(down8k.subarray(0, cap), 8000));
+  } catch {
+    return b64;
+  }
+}
+
 // ============================================================
 // Pure-JS MFCC Voiceprint Extractor (16kHz, 512-pt FFT)
 // ============================================================

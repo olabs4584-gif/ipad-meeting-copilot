@@ -7,11 +7,13 @@ import {
   normalizeAudio,
   extractBestVoicedClip,
   encodeWAV,
+  encodeCompactSpeechWAV,
+  compactWavBase64IfLarge,
   arrayBufferToBase64,
   extractVoiceprint,
   compareVoiceprints,
   mergeVoiceprints,
-} from './voiceprint.js?v=7';
+} from './voiceprint.js?v=8';
 
 // ============================================================
 // State & Persistence
@@ -23,9 +25,10 @@ const STORAGE_KEYS = {
 };
 
 const defaultSettings = {
-  asrProvider: 'gemini-flash',
+  asrProvider: 'gemini-lite',
   llmProvider: 'gemini-flash',
   asrLanguage: 'auto',
+  useAiVoiceprint: true,
   geminiKey: '',
   openaiKey: '',
   deepseekKey: '',
@@ -36,6 +39,10 @@ const defaultSettings = {
 
 let settings = loadJSON(STORAGE_KEYS.settings, defaultSettings);
 let voiceprintProfile = loadJSON(STORAGE_KEYS.voiceprint, null); // { vector, sampleCount, refAudioB64? }
+if (voiceprintProfile && voiceprintProfile.refAudioB64 && voiceprintProfile.refAudioB64.length > 90000) {
+  voiceprintProfile.refAudioB64 = compactWavBase64IfLarge(voiceprintProfile.refAudioB64, 2.5);
+  saveJSON(STORAGE_KEYS.voiceprint, voiceprintProfile);
+}
 
 let transcripts = []; // { id, ts, speaker: 'other'|'me', score, text, pending }
 let isListening = false;
@@ -58,8 +65,11 @@ let lastVoiceMs = 0;
 let noiseFloorRms = 0.004;
 const MIN_VAD_RMS = 0.006;
 const MIN_SPEECH_MS = 450;
-const MAX_SPEECH_MS = 14000;
+const MAX_SPEECH_MS = 10000;
 const CONTEXT_WINDOW_MS = 180000; // keep recent 3 minutes for copilot
+
+// Serial ASR queue so concurrent uploads never choke mobile/VPN connections
+let asrQueue = Promise.resolve();
 
 // Enrollment Buffer
 let enrollChunks = [];
@@ -337,9 +347,10 @@ function flushSpeechSegment() {
   transcripts.push(item);
   renderTranscripts();
 
-  // 3. Send cleaned 16kHz WAV to ASR (+ Gemini neural voiceprint verification when enrolled)
-  const wavBuf = encodeWAV(segment, TARGET_SAMPLE_RATE);
-  transcribeAudio(wavBuf)
+  // 3. Encode compact 8kHz WAV (~4x smaller, fast over Wi-Fi/VPN) and run serialized ASR
+  const wavBuf = encodeCompactSpeechWAV(segment, 10);
+  asrQueue = asrQueue
+    .then(() => transcribeAudio(wavBuf))
     .then((result) => {
       const cleaned = (result.text || '').trim();
       if (!cleaned || cleaned === '[静音]' || cleaned.includes('[静音]')) {
@@ -420,9 +431,9 @@ function finishEnrollment(resumeListening) {
       voiceprintProfile?.sampleCount || 0,
       vp.vector
     );
-    // Save a clean 5-second normalized WAV reference clip for Gemini neural speaker comparison
-    const refClip = extractBestVoicedClip(allSamples, 5, TARGET_SAMPLE_RATE);
-    const refAudioB64 = arrayBufferToBase64(encodeWAV(refClip, TARGET_SAMPLE_RATE));
+    // Save a compact 2.5-second 8kHz normalized WAV reference clip (~54KB base64) for fast Gemini comparison
+    const refClip = extractBestVoicedClip(allSamples, 2.5, TARGET_SAMPLE_RATE);
+    const refAudioB64 = arrayBufferToBase64(encodeCompactSpeechWAV(refClip, 2.5));
     voiceprintProfile = {
       ...merged,
       refAudioB64,
@@ -447,7 +458,7 @@ function finishEnrollment(resumeListening) {
 // Helper: Call Gemini API (auto-supports AI Studio & Vertex AI Express AQ. keys)
 let cachedGeminiEndpointMode = null; // 'aistudio' | 'vertex'
 
-async function callGeminiGenerateContent(model, payload) {
+async function callGeminiGenerateContent(model, payload, timeoutMs = 20000) {
   const apiKey = (settings.geminiKey || '').trim();
   if (!apiKey) throw new Error('请先在设置中填写 Gemini API Key');
   if (apiKey.includes('...') || apiKey.includes('…') || apiKey.length < 25) {
@@ -463,11 +474,24 @@ async function callGeminiGenerateContent(model, payload) {
     if (!isVertex) {
       headers['x-goog-api-key'] = apiKey;
     }
-    const res = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        throw new Error(`请求超时（>${Math.round(timeoutMs / 1000)}秒），请检查网络或代理`);
+      }
+      throw new Error(`网络连接失败（${err.message}），请检查代理或切换更轻模型`);
+    } finally {
+      clearTimeout(timer);
+    }
     const text = await res.text();
     let json = null;
     try {
@@ -543,7 +567,7 @@ async function transcribeAudio(wavBuffer) {
   // Gemini multimodal audio transcription + native neural voiceprint verification
   const b64 = arrayBufferToBase64(wavBuffer);
   const preferredModel =
-    settings.asrProvider === 'gemini-lite' ? 'gemini-3.5-flash-lite' : 'gemini-3.5-flash';
+    settings.asrProvider === 'gemini-flash' ? 'gemini-3.5-flash' : 'gemini-3.5-flash-lite';
   const asrModel = cachedAsrModelFallback || preferredModel;
 
   const langHintMap = {
@@ -556,64 +580,59 @@ async function transcribeAudio(wavBuffer) {
     ? `会议背景与行业词汇参考：${settings.meetingContext}。`
     : '';
 
-  const hasRefAudio = Boolean(voiceprintProfile && voiceprintProfile.refAudioB64);
-  const parts = [];
+  const useRefAudio = Boolean(
+    settings.useAiVoiceprint !== false && voiceprintProfile && voiceprintProfile.refAudioB64
+  );
 
-  if (hasRefAudio) {
-    parts.push({
-      text: `你将听到两段音频：
-【音频1】是用户「我」的声纹参考样本。
-【音频2】是会议现场刚刚录到的一段语音。
-
-请你同时完成两件事：
-1. 仔细比对【音频2】与【音频1】的说话人音色、声带特征和口音，判断【音频2】是不是同一个人（「我」="me"，其他人="other"），给出0-100的把握度。
-2. 精确逐字转写【音频2】的内容（不要转写音频1）。${langHint}${ctxHint}保留所有专业名词与英文缩写。如果【音频2】只有杂音或无人声，text 返回 "[静音]"。
-
-请严格只输出一行 JSON（不要 markdown 代码块）：
-{"speaker":"me或other","confidence":85,"text":"音频2的逐字转写"}`,
-    });
-    parts.push({
-      inlineData: { mimeType: 'audio/wav', data: voiceprintProfile.refAudioB64 },
-    });
-    parts.push({
-      inlineData: { mimeType: 'audio/wav', data: b64 },
-    });
-  } else {
-    parts.push({
-      text: `请精确逐字转写这段会议录音。${langHint}${ctxHint}保留所有专业名词与英文缩写，不要解释、不要加前缀。如果只有噪音或无人声，只回复 [静音]。`,
-    });
-    parts.push({
-      inlineData: { mimeType: 'audio/wav', data: b64 },
-    });
-  }
-
-  // Use minimal thinkingLevel + ample maxOutputTokens so Gemini 3.5 never starves output on internal thoughts
-  const body = {
-    contents: [{ role: 'user', parts }],
-    generationConfig: {
-      maxOutputTokens: 1024,
-      thinkingConfig: { thinkingLevel: 'minimal' },
-    },
+  const buildPayload = (withRef) => {
+    const parts = [];
+    if (withRef) {
+      parts.push({
+        text: `你将听到两段短音频：【音频1】是「我」的声纹样本，【音频2】是现场新语音。
+请比对两段音色判断【音频2】是否为「我」（me）还是其他人（other），并精确逐字转写【音频2】（不要转写音频1）。${langHint}${ctxHint}若【音频2】无清晰人声则 text 返回 "[静音]"。
+只输出一行 JSON：{"speaker":"me或other","confidence":85,"text":"音频2逐字转写"}`,
+      });
+      parts.push({ inlineData: { mimeType: 'audio/wav', data: voiceprintProfile.refAudioB64 } });
+      parts.push({ inlineData: { mimeType: 'audio/wav', data: b64 } });
+    } else {
+      parts.push({
+        text: `请精确逐字转写这段会议录音。${langHint}${ctxHint}保留所有专业名词与英文缩写，不要解释、不要加前缀。如果只有噪音或无人声，只回复 [静音]。`,
+      });
+      parts.push({ inlineData: { mimeType: 'audio/wav', data: b64 } });
+    }
+    return {
+      contents: [{ role: 'user', parts }],
+      generationConfig: {
+        maxOutputTokens: 1024,
+        thinkingConfig: { thinkingLevel: 'minimal' },
+      },
+    };
   };
 
+  let withRefUsed = useRefAudio;
+  let body = buildPayload(withRefUsed);
   let data;
   try {
-    data = await callGeminiGenerateContent(asrModel, body);
+    data = await callGeminiGenerateContent(asrModel, body, 18000);
   } catch (err) {
-    // Fallback to flash-lite if gemini-3.5-flash is unavailable or thinkingConfig rejected
     if (asrModel !== 'gemini-3.5-flash-lite' && /404|403|not found|no longer available/i.test(err.message)) {
       cachedAsrModelFallback = 'gemini-3.5-flash-lite';
-      data = await callGeminiGenerateContent('gemini-3.5-flash-lite', body);
+      data = await callGeminiGenerateContent('gemini-3.5-flash-lite', body, 18000);
     } else if (/thinkingConfig|thinkingLevel/i.test(err.message)) {
       delete body.generationConfig.thinkingConfig;
-      data = await callGeminiGenerateContent(asrModel, body);
+      data = await callGeminiGenerateContent(asrModel, body, 18000);
+    } else if (withRefUsed && /超时|连接失败|Load failed/i.test(err.message)) {
+      // Auto-retry once with smaller single-audio payload if VPN/network choked on 2 clips
+      withRefUsed = false;
+      body = buildPayload(false);
+      data = await callGeminiGenerateContent('gemini-3.5-flash-lite', body, 18000);
     } else {
       throw err;
     }
   }
 
   const rawText = extractGeminiText(data);
-  if (!hasRefAudio) {
+  if (!withRefUsed) {
     return { text: rawText, speaker: null, confidence: null };
   }
 
@@ -1063,8 +1082,8 @@ vpThreshold.addEventListener('input', () => {
 
 // Settings Modal
 function openSettings() {
-  // Migrate legacy 'gemini' value to 'gemini-flash'
-  if (settings.asrProvider === 'gemini') settings.asrProvider = 'gemini-flash';
+  // Migrate legacy 'gemini' value to fast & proven 'gemini-lite'
+  if (settings.asrProvider === 'gemini') settings.asrProvider = 'gemini-lite';
   $('asrProvider').value = settings.asrProvider;
   $('asrLanguage').value = settings.asrLanguage || 'auto';
   $('llmProvider').value = settings.llmProvider;
@@ -1109,15 +1128,17 @@ if (btnTestGemini) {
     btnTestGemini.disabled = true;
     testResult.textContent = '正在测试连通性…';
     try {
+      const t0 = Date.now();
       const data = await callGeminiGenerateContent('gemini-3.5-flash-lite', {
         contents: [{ role: 'user', parts: [{ text: '回复OK' }] }],
         generationConfig: {
           maxOutputTokens: 256,
           thinkingConfig: { thinkingLevel: 'minimal' },
         },
-      });
+      }, 15000);
+      const ms = Date.now() - t0;
       const reply = extractGeminiText(data) || 'OK';
-      testResult.textContent = `✅ 连接成功（${cachedGeminiEndpointMode === 'vertex' ? 'Vertex AI' : 'AI Studio'}）：${reply.trim()}`;
+      testResult.textContent = `✅ 连接成功（${ms}ms · ${cachedGeminiEndpointMode === 'vertex' ? 'Vertex AI' : 'AI Studio'}）：${reply.trim()}`;
     } catch (err) {
       testResult.textContent = `❌ ${err.message}`;
     } finally {
