@@ -77,14 +77,14 @@ export function highPassFilter(samples, sampleRate = TARGET_SAMPLE_RATE, cutoffH
  * Peak-normalize audio to targetPeak (default 0.75 = -2.5 dBFS) with maxGain cap
  * so quiet room voices become crystal clear without amplifying pure silence.
  */
-export function normalizeAudio(samples, targetPeak = 0.75, maxGain = 10) {
+export function normalizeAudio(samples, targetPeak = 0.78, maxGain = 25) {
   if (!samples || samples.length === 0) return samples;
   let peak = 0;
   for (let i = 0; i < samples.length; i++) {
     const a = Math.abs(samples[i]);
     if (a > peak) peak = a;
   }
-  if (peak < 0.004) return samples;
+  if (peak < 0.0015) return samples;
   const gain = Math.min(maxGain, targetPeak / peak);
   const out = new Float32Array(samples.length);
   for (let i = 0; i < samples.length; i++) {

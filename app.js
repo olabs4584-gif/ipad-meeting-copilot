@@ -11,7 +11,7 @@ import {
   extractVoiceprint,
   compareVoiceprints,
   mergeVoiceprints,
-} from './voiceprint.js?v=6';
+} from './voiceprint.js?v=7';
 
 // ============================================================
 // State & Persistence
@@ -48,15 +48,16 @@ let mediaStream = null;
 let processorNode = null;
 let sourceNode = null;
 
-// VAD Segmentation State
+// VAD Segmentation State (Adaptive Noise Floor)
 let preRollChunks = []; // Keep last ~0.5s before speech trigger so word starts are never cut off
 const MAX_PREROLL_CHUNKS = 6;
 let speechChunks = [];
 let speechActive = false;
 let speechStartMs = 0;
 let lastVoiceMs = 0;
-const VAD_ENERGY_THRESHOLD = 0.012;
-const MIN_SPEECH_MS = 550;
+let noiseFloorRms = 0.004;
+const MIN_VAD_RMS = 0.006;
+const MIN_SPEECH_MS = 450;
 const MAX_SPEECH_MS = 14000;
 const CONTEXT_WINDOW_MS = 180000; // keep recent 3 minutes for copilot
 
@@ -199,11 +200,12 @@ async function ensureMicStream() {
     throw new Error('当前浏览器无法调用麦克风，请确认是通过 HTTPS 或 localhost 打开。');
   }
   if (!mediaStream) {
-    // Disable phone-call echoCancellation/noiseSuppression so room voices and vocal timbre stay clear
+    // Keep Apple VoiceProcessingIO gain (echoCancellation: true) while disabling noiseSuppression
+    // so both near and far meeting voices stay clear and natural on iPadOS Safari.
     mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
-        echoCancellation: false,
+        echoCancellation: true,
         noiseSuppression: false,
         autoGainControl: true,
       },
@@ -249,8 +251,8 @@ function handleAudioProcess(event) {
   const samples16k = downsampleBuffer(input, audioCtx.sampleRate, TARGET_SAMPLE_RATE);
   const rms = computeRMS(samples16k);
 
-  // Update visual level bar
-  const pct = Math.min(100, Math.round(rms * 650));
+  // Update visual level bar (boosted visual scale so normal speech shows clearly)
+  const pct = Math.min(100, Math.round(rms * 1200));
   levelBar.style.width = `${pct}%`;
 
   // Mode 1: Enrolling user's own voiceprint
@@ -259,21 +261,25 @@ function handleAudioProcess(event) {
     return;
   }
 
-  // Mode 2: Continuous meeting listener with VAD
+  // Mode 2: Continuous meeting listener with Adaptive Noise-Floor VAD
   if (!isListening) return;
 
   const now = Date.now();
-  if (rms >= VAD_ENERGY_THRESHOLD) {
+  const triggerThreshold = Math.max(MIN_VAD_RMS, Math.min(0.05, noiseFloorRms * 2.4));
+  const holdThreshold = Math.max(MIN_VAD_RMS * 0.75, triggerThreshold * 0.72);
+
+  if (rms >= (speechActive ? holdThreshold : triggerThreshold)) {
     if (!speechActive) {
       speechActive = true;
       speechStartMs = now;
       // Prepend pre-roll buffer so initial consonants/syllables are never chopped
       speechChunks = [...preRollChunks];
       preRollChunks = [];
-      statusPill.textContent = '检测到人声…';
     }
     lastVoiceMs = now;
     speechChunks.push(samples16k);
+    const sec = ((now - speechStartMs) / 1000).toFixed(1);
+    statusPill.textContent = `🔴 收音中 ${sec}s`;
 
     // Cut segment if speaker talks continuously beyond MAX_SPEECH_MS
     if (now - speechStartMs >= MAX_SPEECH_MS) {
@@ -286,6 +292,8 @@ function handleAudioProcess(event) {
       flushSpeechSegment();
     }
   } else {
+    // Slowly adapt ambient room noise floor when nobody is speaking
+    noiseFloorRms = noiseFloorRms * 0.94 + rms * 0.06;
     preRollChunks.push(samples16k);
     if (preRollChunks.length > MAX_PREROLL_CHUNKS) {
       preRollChunks.shift();
@@ -334,7 +342,7 @@ function flushSpeechSegment() {
   transcribeAudio(wavBuf)
     .then((result) => {
       const cleaned = (result.text || '').trim();
-      if (!cleaned || cleaned === '[静音]' || cleaned.length < 2) {
+      if (!cleaned || cleaned === '[静音]' || cleaned.includes('[静音]')) {
         transcripts = transcripts.filter((u) => u.id !== item.id);
       } else {
         item.text = cleaned;
@@ -499,6 +507,16 @@ async function callGeminiGenerateContent(model, payload) {
   return result.json;
 }
 
+function extractGeminiText(data) {
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  // Filter out internal thought parts on Gemini 3.5 thinking models
+  const visible = parts.filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text);
+  if (visible.length > 0) return visible.join('');
+  return parts.map((p) => p.text || '').join('');
+}
+
+let cachedAsrModelFallback = null;
+
 async function transcribeAudio(wavBuffer) {
   if (settings.asrProvider === 'openai') {
     if (!settings.openaiKey) throw new Error('请先在设置中填写 OpenAI API Key');
@@ -524,8 +542,9 @@ async function transcribeAudio(wavBuffer) {
 
   // Gemini multimodal audio transcription + native neural voiceprint verification
   const b64 = arrayBufferToBase64(wavBuffer);
-  const asrModel =
+  const preferredModel =
     settings.asrProvider === 'gemini-lite' ? 'gemini-3.5-flash-lite' : 'gemini-3.5-flash';
+  const asrModel = cachedAsrModelFallback || preferredModel;
 
   const langHintMap = {
     auto: '语言可能是普通话、粤语或中英混杂，请按原语言忠实转写（粤语保留自然粤语用词，普通话用简体中文）。',
@@ -568,11 +587,12 @@ async function transcribeAudio(wavBuffer) {
     });
   }
 
+  // Use minimal thinkingLevel + ample maxOutputTokens so Gemini 3.5 never starves output on internal thoughts
   const body = {
     contents: [{ role: 'user', parts }],
     generationConfig: {
-      temperature: 0.0,
-      maxOutputTokens: 320,
+      maxOutputTokens: 1024,
+      thinkingConfig: { thinkingLevel: 'minimal' },
     },
   };
 
@@ -580,15 +600,19 @@ async function transcribeAudio(wavBuffer) {
   try {
     data = await callGeminiGenerateContent(asrModel, body);
   } catch (err) {
-    // Fallback to flash-lite if gemini-3.5-flash is unavailable on this key
-    if (asrModel !== 'gemini-3.5-flash-lite' && /404|not found|no longer available/i.test(err.message)) {
+    // Fallback to flash-lite if gemini-3.5-flash is unavailable or thinkingConfig rejected
+    if (asrModel !== 'gemini-3.5-flash-lite' && /404|403|not found|no longer available/i.test(err.message)) {
+      cachedAsrModelFallback = 'gemini-3.5-flash-lite';
       data = await callGeminiGenerateContent('gemini-3.5-flash-lite', body);
+    } else if (/thinkingConfig|thinkingLevel/i.test(err.message)) {
+      delete body.generationConfig.thinkingConfig;
+      data = await callGeminiGenerateContent(asrModel, body);
     } else {
       throw err;
     }
   }
 
-  const rawText = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+  const rawText = extractGeminiText(data);
   if (!hasRefAudio) {
     return { text: rawText, speaker: null, confidence: null };
   }
@@ -656,13 +680,24 @@ async function queryCopilot(targetContext, manualTopic) {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       tools: [{ google_search: {} }], // Live web search grounding!
       generationConfig: {
-        temperature: 0.3,
-        maxOutputTokens: 1024,
+        maxOutputTokens: 2048,
+        thinkingConfig: { thinkingLevel: 'low' },
       },
     };
-    const data = await callGeminiGenerateContent(model, body);
-    const rawText =
-      data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+    let data;
+    try {
+      data = await callGeminiGenerateContent(model, body);
+    } catch (err) {
+      if (model !== 'gemini-3.5-flash-lite' && /404|403|not found|no longer available/i.test(err.message)) {
+        data = await callGeminiGenerateContent('gemini-3.5-flash-lite', body);
+      } else if (/thinkingConfig|thinkingLevel/i.test(err.message)) {
+        delete body.generationConfig.thinkingConfig;
+        data = await callGeminiGenerateContent(model, body);
+      } else {
+        throw err;
+      }
+    }
+    const rawText = extractGeminiText(data);
     const chunks = data?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
     const sources = chunks
       .filter((c) => c.web?.uri)
@@ -1053,6 +1088,7 @@ btnSaveSettings.addEventListener('click', () => {
   settings.meetingContext = $('meetingContext').value.trim();
   settings.vadSilenceMs = Number($('vadSilenceMs').value) || 1200;
   cachedGeminiEndpointMode = null;
+  cachedAsrModelFallback = null;
   saveJSON(STORAGE_KEYS.settings, settings);
   updateBadges();
   settingsModal.classList.remove('open');
@@ -1075,9 +1111,12 @@ if (btnTestGemini) {
     try {
       const data = await callGeminiGenerateContent('gemini-3.5-flash-lite', {
         contents: [{ role: 'user', parts: [{ text: '回复OK' }] }],
-        generationConfig: { maxOutputTokens: 16 },
+        generationConfig: {
+          maxOutputTokens: 256,
+          thinkingConfig: { thinkingLevel: 'minimal' },
+        },
       });
-      const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || 'OK';
+      const reply = extractGeminiText(data) || 'OK';
       testResult.textContent = `✅ 连接成功（${cachedGeminiEndpointMode === 'vertex' ? 'Vertex AI' : 'AI Studio'}）：${reply.trim()}`;
     } catch (err) {
       testResult.textContent = `❌ ${err.message}`;
