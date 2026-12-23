@@ -408,6 +408,9 @@ let cachedGeminiEndpointMode = null; // 'aistudio' | 'vertex'
 async function callGeminiGenerateContent(model, payload) {
   const apiKey = (settings.geminiKey || '').trim();
   if (!apiKey) throw new Error('请先在设置中填写 Gemini API Key');
+  if (apiKey.includes('...') || apiKey.includes('…') || apiKey.length < 25) {
+    throw new Error('密钥不完整（含省略号或过短），请回到 AI Studio 点击“复制图标”完整复制');
+  }
 
   const tryEndpoint = async (mode) => {
     const isVertex = mode === 'vertex';
