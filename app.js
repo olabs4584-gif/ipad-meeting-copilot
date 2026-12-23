@@ -11,7 +11,7 @@ import {
   extractVoiceprint,
   compareVoiceprints,
   mergeVoiceprints,
-} from './voiceprint.js';
+} from './voiceprint.js?v=6';
 
 // ============================================================
 // State & Persistence
