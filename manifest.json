@@ -1,0 +1,18 @@
+{
+  "name": "会议实时提词助手",
+  "short_name": "会议助手",
+  "description": "面向 iPad mini 的实时会议监听、声纹区分与一键专业名词提词助手",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b101b",
+  "theme_color": "#0b101b",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

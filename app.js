@@ -1,0 +1,918 @@
+import {
+  TARGET_SAMPLE_RATE,
+  downsampleBuffer,
+  computeRMS,
+  concatFloat32,
+  encodeWAV,
+  arrayBufferToBase64,
+  extractVoiceprint,
+  compareVoiceprints,
+  mergeVoiceprints,
+} from './voiceprint.js';
+
+// ============================================================
+// State & Persistence
+// ============================================================
+
+const STORAGE_KEYS = {
+  settings: 'mc_settings_v1',
+  voiceprint: 'mc_voiceprint_v1',
+};
+
+const defaultSettings = {
+  asrProvider: 'gemini',
+  llmProvider: 'gemini-flash',
+  geminiKey: '',
+  openaiKey: '',
+  deepseekKey: '',
+  meetingContext: '',
+  vadSilenceMs: 1200,
+  vpThreshold: 0.78,
+};
+
+let settings = loadJSON(STORAGE_KEYS.settings, defaultSettings);
+let voiceprintProfile = loadJSON(STORAGE_KEYS.voiceprint, null); // { vector: number[], sampleCount: number }
+
+let transcripts = []; // { id, ts, speaker: 'other'|'me', score, text, pending }
+let isListening = false;
+let isEnrolling = false;
+let wakeLock = null;
+
+// Audio Capture State
+let audioCtx = null;
+let mediaStream = null;
+let processorNode = null;
+let sourceNode = null;
+
+// VAD Segmentation State
+let speechChunks = [];
+let speechActive = false;
+let speechStartMs = 0;
+let lastVoiceMs = 0;
+const VAD_ENERGY_THRESHOLD = 0.015;
+const MIN_SPEECH_MS = 650;
+const MAX_SPEECH_MS = 12000;
+const CONTEXT_WINDOW_MS = 180000; // keep recent 3 minutes for copilot
+
+// Enrollment Buffer
+let enrollChunks = [];
+
+// ============================================================
+// DOM References
+// ============================================================
+
+const $ = (id) => document.getElementById(id);
+
+const statusDot = $('statusDot');
+const statusPill = $('statusPill');
+const btnListen = $('btnListen');
+const btnEnroll = $('btnEnroll');
+const btnSettings = $('btnSettings');
+const btnFlushNow = $('btnFlushNow');
+const btnClearLog = $('btnClearLog');
+const btnClearCards = $('btnClearCards');
+const btnTrigger = $('btnTrigger');
+const quickTopicInput = $('quickTopicInput');
+const levelBar = $('levelBar');
+const vpBadge = $('vpBadge');
+const uttCount = $('uttCount');
+const modelBadge = $('modelBadge');
+const transcriptList = $('transcriptList');
+const copilotBody = $('copilotBody');
+const toastEl = $('toast');
+
+// Modals
+const enrollModal = $('enrollModal');
+const btnCloseEnroll = $('btnCloseEnroll');
+const btnStartEnroll = $('btnStartEnroll');
+const btnClearVP = $('btnClearVP');
+const enrollProgress = $('enrollProgress');
+const enrollStatus = $('enrollStatus');
+const vpThreshold = $('vpThreshold');
+const vpThresholdVal = $('vpThresholdVal');
+
+const settingsModal = $('settingsModal');
+const btnCloseSettings = $('btnCloseSettings');
+const btnSaveSettings = $('btnSaveSettings');
+
+// ============================================================
+// Helpers
+// ============================================================
+
+function loadJSON(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return typeof fallback === 'object' && fallback !== null ? { ...fallback } : fallback;
+    return typeof fallback === 'object' && fallback !== null
+      ? { ...fallback, ...JSON.parse(raw) }
+      : JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJSON(key, value) {
+  localStorage.setItem(key, JSON.stringify(value));
+}
+
+let toastTimer = null;
+function showToast(msg, duration = 2600) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), duration);
+}
+
+function formatTime(ts) {
+  const d = new Date(ts);
+  return d.toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function updateBadges() {
+  const modelLabels = {
+    'gemini-flash': 'Gemini 2.5 Flash · 联网',
+    'gemini-pro': 'Gemini 2.5 Pro · 联网',
+    'openai-mini': 'OpenAI GPT-4o-mini',
+    'openai-4o': 'OpenAI GPT-4o',
+    deepseek: 'DeepSeek Chat',
+  };
+  modelBadge.textContent = modelLabels[settings.llmProvider] || settings.llmProvider;
+
+  if (voiceprintProfile && voiceprintProfile.vector) {
+    vpBadge.textContent = `已录声纹 (${voiceprintProfile.sampleCount}次)`;
+    enrollStatus.textContent = `当前状态：已录入（${voiceprintProfile.sampleCount} 次样本）`;
+  } else {
+    vpBadge.textContent = '声纹未录入';
+    enrollStatus.textContent = '当前状态：未录入（默认全部标为“别人”）';
+  }
+  vpThreshold.value = settings.vpThreshold;
+  vpThresholdVal.textContent = Number(settings.vpThreshold).toFixed(2);
+}
+
+async function requestWakeLock() {
+  try {
+    if ('wakeLock' in navigator && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => {
+        wakeLock = null;
+      });
+    }
+  } catch {
+    // Ignore on unsupported browsers
+  }
+}
+
+async function releaseWakeLock() {
+  try {
+    if (wakeLock) {
+      await wakeLock.release();
+      wakeLock = null;
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+// ============================================================
+// Audio Pipeline (Safari iPadOS compatible)
+// ============================================================
+
+async function ensureMicStream() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error('当前浏览器无法调用麦克风，请确认是通过 HTTPS 或 localhost 打开。');
+  }
+  if (!mediaStream) {
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+  }
+  if (!audioCtx) {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new AudioContextClass();
+  }
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume();
+  }
+  if (!sourceNode) {
+    sourceNode = audioCtx.createMediaStreamSource(mediaStream);
+    processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
+    processorNode.onaudioprocess = handleAudioProcess;
+    sourceNode.connect(processorNode);
+    processorNode.connect(audioCtx.destination);
+  }
+}
+
+function stopMicStream() {
+  if (processorNode) {
+    processorNode.disconnect();
+    processorNode = null;
+  }
+  if (sourceNode) {
+    sourceNode.disconnect();
+    sourceNode = null;
+  }
+  if (mediaStream) {
+    mediaStream.getTracks().forEach((t) => t.stop());
+    mediaStream = null;
+  }
+  if (audioCtx) {
+    audioCtx.close().catch(() => {});
+    audioCtx = null;
+  }
+}
+
+function handleAudioProcess(event) {
+  const input = event.inputBuffer.getChannelData(0);
+  const samples16k = downsampleBuffer(input, audioCtx.sampleRate, TARGET_SAMPLE_RATE);
+  const rms = computeRMS(samples16k);
+
+  // Update visual level bar
+  const pct = Math.min(100, Math.round(rms * 650));
+  levelBar.style.width = `${pct}%`;
+
+  // Mode 1: Enrolling user's own voiceprint
+  if (isEnrolling) {
+    enrollChunks.push(samples16k);
+    return;
+  }
+
+  // Mode 2: Continuous meeting listener with VAD
+  if (!isListening) return;
+
+  const now = Date.now();
+  if (rms >= VAD_ENERGY_THRESHOLD) {
+    if (!speechActive) {
+      speechActive = true;
+      speechStartMs = now;
+      speechChunks = [];
+      statusPill.textContent = '检测到人声…';
+    }
+    lastVoiceMs = now;
+    speechChunks.push(samples16k);
+
+    // Cut segment if speaker talks continuously beyond MAX_SPEECH_MS
+    if (now - speechStartMs >= MAX_SPEECH_MS) {
+      flushSpeechSegment();
+    }
+  } else if (speechActive) {
+    speechChunks.push(samples16k);
+    const silenceMs = Number(settings.vadSilenceMs) || 1200;
+    if (now - lastVoiceMs >= silenceMs) {
+      flushSpeechSegment();
+    }
+  }
+}
+
+function flushSpeechSegment() {
+  if (!speechActive || speechChunks.length === 0) return;
+  const durationMs = Date.now() - speechStartMs;
+  const segment = concatFloat32(speechChunks);
+  speechActive = false;
+  speechChunks = [];
+  statusPill.textContent = isListening ? '监听中…' : '已暂停';
+
+  if (durationMs < MIN_SPEECH_MS) return;
+
+  // 1. Local MFCC voiceprint check: "me" vs "other"
+  let speaker = 'other';
+  let score = 0;
+  if (voiceprintProfile && voiceprintProfile.vector) {
+    const vp = extractVoiceprint(segment);
+    if (vp) {
+      score = compareVoiceprints(vp.vector, voiceprintProfile.vector);
+      speaker = score >= Number(settings.vpThreshold) ? 'me' : 'other';
+      vpBadge.textContent = `声纹 ${Math.round(score * 100)}% → ${speaker === 'me' ? '我' : '别人'}`;
+      statusDot.className = `brand-dot ${speaker === 'me' ? 'me' : 'listening'}`;
+    }
+  }
+
+  // 2. Create pending transcript row
+  const item = {
+    id: `utt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    ts: Date.now(),
+    speaker,
+    score,
+    text: '转写中…',
+    pending: true,
+  };
+  transcripts.push(item);
+  renderTranscripts();
+
+  // 3. Send 16kHz WAV to ASR (Gemini or OpenAI Whisper)
+  const wavBuf = encodeWAV(segment, TARGET_SAMPLE_RATE);
+  transcribeAudio(wavBuf)
+    .then((text) => {
+      const cleaned = (text || '').trim();
+      if (!cleaned || cleaned === '[静音]' || cleaned.length < 2) {
+        transcripts = transcripts.filter((u) => u.id !== item.id);
+      } else {
+        item.text = cleaned;
+        item.pending = false;
+      }
+      renderTranscripts();
+    })
+    .catch((err) => {
+      item.text = `[转写失败：${err.message}]`;
+      item.pending = false;
+      renderTranscripts();
+    });
+}
+
+// ============================================================
+// Voiceprint Enrollment Flow (10 seconds)
+// ============================================================
+
+async function runVoiceprintEnrollment() {
+  if (isEnrolling) return;
+  const wasListening = isListening;
+  isListening = false;
+  speechActive = false;
+  speechChunks = [];
+
+  try {
+    await ensureMicStream();
+  } catch (err) {
+    showToast(err.message, 4000);
+    return;
+  }
+
+  isEnrolling = true;
+  enrollChunks = [];
+  btnStartEnroll.disabled = true;
+  btnStartEnroll.textContent = '正在录制… 请朗读';
+  enrollProgress.style.width = '0%';
+
+  const totalMs = 10000;
+  const startTs = Date.now();
+  const timer = setInterval(() => {
+    const elapsed = Date.now() - startTs;
+    const pct = Math.min(100, (elapsed / totalMs) * 100);
+    enrollProgress.style.width = `${pct}%`;
+    if (elapsed >= totalMs) {
+      clearInterval(timer);
+      finishEnrollment(wasListening);
+    }
+  }, 100);
+}
+
+function finishEnrollment(resumeListening) {
+  isEnrolling = false;
+  btnStartEnroll.disabled = false;
+  btnStartEnroll.textContent = '再次录制（叠加样本更准）';
+
+  const allSamples = concatFloat32(enrollChunks);
+  enrollChunks = [];
+
+  const vp = extractVoiceprint(allSamples, 0.008);
+  if (!vp || vp.activeFrames < 25) {
+    showToast('有效人声太短，请靠近麦克风重试', 3500);
+  } else {
+    voiceprintProfile = mergeVoiceprints(
+      voiceprintProfile?.vector || null,
+      voiceprintProfile?.sampleCount || 0,
+      vp.vector
+    );
+    saveJSON(STORAGE_KEYS.voiceprint, voiceprintProfile);
+    updateBadges();
+    showToast(`声纹录入成功！（共 ${vp.activeFrames} 帧特征）`);
+  }
+
+  if (resumeListening) {
+    isListening = true;
+    statusPill.textContent = '监听中…';
+  } else {
+    stopMicStream();
+  }
+}
+
+// ============================================================
+// ASR Providers (Gemini 2.5 Flash Audio & OpenAI Whisper)
+// ============================================================
+
+async function transcribeAudio(wavBuffer) {
+  if (settings.asrProvider === 'openai') {
+    if (!settings.openaiKey) throw new Error('请先在设置中填写 OpenAI API Key');
+    const blob = new Blob([wavBuffer], { type: 'audio/wav' });
+    const form = new FormData();
+    form.append('file', blob, 'segment.wav');
+    form.append('model', 'whisper-1');
+    const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${settings.openaiKey}` },
+      body: form,
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`OpenAI ASR ${res.status}: ${errText.slice(0, 120)}`);
+    }
+    const data = await res.json();
+    return data.text || '';
+  }
+
+  // Default: Gemini 2.5 Flash multimodal audio transcription
+  if (!settings.geminiKey) throw new Error('请先在设置中填写 Gemini API Key');
+  const b64 = arrayBufferToBase64(wavBuffer);
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
+    settings.geminiKey
+  )}`;
+  const body = {
+    contents: [
+      {
+        parts: [
+          {
+            text:
+              '请忠实逐字转写这段会议录音（可能是普通话、粤语或中英混杂）。保留所有专业名词与英文缩写，不要解释、不要加前缀。如果只有噪音或无人声，请只回复 [静音]。',
+          },
+          {
+            inline_data: {
+              mime_type: 'audio/wav',
+              data: b64,
+            },
+          },
+        ],
+      },
+    ],
+    generationConfig: {
+      temperature: 0.0,
+      maxOutputTokens: 256,
+    },
+  };
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Gemini ASR ${res.status}: ${errText.slice(0, 120)}`);
+  }
+  const data = await res.json();
+  return data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+}
+
+// ============================================================
+// Copilot LLM Providers (Gemini + Google Search, OpenAI, DeepSeek)
+// ============================================================
+
+function buildCopilotPrompt(targetContext, manualTopic) {
+  const bg = settings.meetingContext ? `【会议背景】${settings.meetingContext}\n` : '';
+  const focus = manualTopic
+    ? `【用户手动指定的关键词/话题】${manualTopic}\n`
+    : '请自动锁定「别人」最近提到的最关键的专业名词、概念、标准或问题。\n';
+
+  return `${bg}你是一位顶级实时会议提词助手，正在协助用户应对一场真实会议。用户刚刚听到别人提到了一个不熟悉的名词或话题，需要你在 3 秒内扫一眼就能看懂并自然回应。
+
+${focus}
+【最近现场对话记录】
+${targetContext || '（暂无录音文本，请直接针对用户输入的关键词作答）'}
+
+请严格按以下 JSON 格式输出（不要包裹 markdown 代码块以外的多余闲聊）：
+{
+  "topic": "核心专业名词或问题（简短标题）",
+  "plain_explanation": "一句话白话解释（不超过60字，直白易懂）",
+  "key_points": [
+    "关键背景/行业常识/数据要点 1",
+    "关键要点 2",
+    "关键要点 3"
+  ],
+  "reply_safe": "稳妥确认版回应话术（可以直接在会议里自然说出口，显得专业不露怯）",
+  "reply_followup": "深入追问版回应话术（把球踢回去或引导对方展开细节，争取思考时间）"
+}`;
+}
+
+async function queryCopilot(targetContext, manualTopic) {
+  const prompt = buildCopilotPrompt(targetContext, manualTopic);
+  const provider = settings.llmProvider;
+
+  if (provider === 'gemini-flash' || provider === 'gemini-pro') {
+    if (!settings.geminiKey) throw new Error('请先在设置中填写 Gemini API Key');
+    const model = provider === 'gemini-pro' ? 'gemini-2.5-pro' : 'gemini-2.5-flash';
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+      settings.geminiKey
+    )}`;
+    const body = {
+      contents: [{ parts: [{ text: prompt }] }],
+      tools: [{ google_search: {} }], // Live web search grounding!
+      generationConfig: {
+        temperature: 0.3,
+        maxOutputTokens: 1024,
+      },
+    };
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const t = await res.text();
+      throw new Error(`Gemini ${res.status}: ${t.slice(0, 140)}`);
+    }
+    const data = await res.json();
+    const rawText =
+      data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+    const chunks = data?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+    const sources = chunks
+      .filter((c) => c.web?.uri)
+      .slice(0, 4)
+      .map((c) => ({ title: c.web.title || c.web.uri, uri: c.web.uri }));
+    return { parsed: parseCueJSON(rawText), sources };
+  }
+
+  if (provider === 'openai-mini' || provider === 'openai-4o') {
+    if (!settings.openaiKey) throw new Error('请先在设置中填写 OpenAI API Key');
+    const model = provider === 'openai-4o' ? 'gpt-4o' : 'gpt-4o-mini';
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${settings.openaiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.3,
+        response_format: { type: 'json_object' },
+        messages: [{ role: 'user', content: prompt }],
+      }),
+    });
+    if (!res.ok) {
+      const t = await res.text();
+      throw new Error(`OpenAI ${res.status}: ${t.slice(0, 140)}`);
+    }
+    const data = await res.json();
+    const rawText = data?.choices?.[0]?.message?.content || '';
+    return { parsed: parseCueJSON(rawText), sources: [] };
+  }
+
+  if (provider === 'deepseek') {
+    if (!settings.deepseekKey) throw new Error('请先在设置中填写 DeepSeek API Key');
+    const res = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${settings.deepseekKey}`,
+      },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        temperature: 0.3,
+        response_format: { type: 'json_object' },
+        messages: [{ role: 'user', content: prompt }],
+      }),
+    });
+    if (!res.ok) {
+      const t = await res.text();
+      throw new Error(`DeepSeek ${res.status}: ${t.slice(0, 140)}`);
+    }
+    const data = await res.json();
+    const rawText = data?.choices?.[0]?.message?.content || '';
+    return { parsed: parseCueJSON(rawText), sources: [] };
+  }
+
+  throw new Error(`未知的模型配置：${provider}`);
+}
+
+function parseCueJSON(rawText) {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    try {
+      return JSON.parse(cleaned.slice(start, end + 1));
+    } catch {
+      // Fallback below
+    }
+  }
+  return {
+    topic: '实时解答',
+    plain_explanation: cleaned,
+    key_points: [],
+    reply_safe: '',
+    reply_followup: '',
+  };
+}
+
+// ============================================================
+// Rendering & Triggering
+// ============================================================
+
+function renderTranscripts() {
+  uttCount.textContent = `${transcripts.length} 条`;
+  if (transcripts.length === 0) {
+    transcriptList.innerHTML = `
+      <div class="empty-hint">
+        <strong>监听就绪</strong><br />
+        检测到人声后会自动区分「别人」和「我」并实时显示在这里。
+      </div>`;
+    return;
+  }
+
+  transcriptList.innerHTML = transcripts
+    .map((u) => {
+      const label = u.speaker === 'me' ? '我' : '别人';
+      const scoreText =
+        voiceprintProfile && u.score > 0 ? ` · ${Math.round(u.score * 100)}%` : '';
+      return `
+        <div class="utt ${u.speaker}" data-id="${u.id}">
+          <div class="utt-meta">
+            <span class="speaker-tag" data-toggle="${u.id}" title="点击可手动切换 我 / 别人">${label}${scoreText}</span>
+            <span>${formatTime(u.ts)}</span>
+          </div>
+          <div class="utt-text">${escapeHtml(u.text)}</div>
+          ${
+            !u.pending
+              ? `<div class="utt-actions">
+                   <button class="mini-btn" data-ask="${u.id}">⚡ 针对这句解答</button>
+                 </div>`
+              : ''
+          }
+        </div>`;
+    })
+    .join('');
+
+  transcriptList.scrollTop = transcriptList.scrollHeight;
+}
+
+async function triggerCopilot(specificUttId = null) {
+  // If someone is mid-sentence, flush right away
+  if (speechActive && speechChunks.length > 0) {
+    flushSpeechSegment();
+  }
+
+  const manualTopic = quickTopicInput.value.trim();
+  const now = Date.now();
+
+  let contextLines = [];
+  if (specificUttId) {
+    const target = transcripts.find((u) => u.id === specificUttId);
+    if (target) {
+      contextLines.push(`[${target.speaker === 'me' ? '我' : '别人'}] ${target.text}`);
+    }
+  } else {
+    const recent = transcripts.filter(
+      (u) => !u.pending && now - u.ts <= CONTEXT_WINDOW_MS
+    );
+    const othersRecent = recent.filter((u) => u.speaker === 'other');
+    const chosen = othersRecent.length > 0 ? othersRecent.slice(-6) : recent.slice(-6);
+    contextLines = chosen.map(
+      (u) => `[${u.speaker === 'me' ? '我' : '别人'}] ${u.text}`
+    );
+  }
+
+  if (contextLines.length === 0 && !manualTopic) {
+    showToast('暂时没有捕捉到别人说的话，也可以在输入框直接打关键词', 3000);
+    return;
+  }
+
+  btnTrigger.disabled = true;
+  btnTrigger.classList.add('loading');
+  btnTrigger.innerHTML = '<span>⏳ 正在检索并生成提词卡…</span>';
+
+  try {
+    const { parsed, sources } = await queryCopilot(
+      contextLines.join('\n'),
+      manualTopic
+    );
+    prependCueCard(parsed, sources);
+    quickTopicInput.value = '';
+  } catch (err) {
+    showToast(err.message, 4500);
+  } finally {
+    btnTrigger.disabled = false;
+    btnTrigger.classList.remove('loading');
+    btnTrigger.innerHTML = '<span>⚡ 帮我查 / 怎么回</span>';
+  }
+}
+
+function prependCueCard(cue, sources = []) {
+  const empty = copilotBody.querySelector('.empty-hint');
+  if (empty) empty.remove();
+
+  const pointsHtml =
+    Array.isArray(cue.key_points) && cue.key_points.length > 0
+      ? `<div class="cue-section">
+           <h4>📌 关键要点</h4>
+           <ul>${cue.key_points.map((p) => `<li>${escapeHtml(p)}</li>`).join('')}</ul>
+         </div>`
+      : '';
+
+  const repliesHtml =
+    cue.reply_safe || cue.reply_followup
+      ? `<div class="cue-section">
+           <h4>💬 可直接出口的回应话术</h4>
+           ${
+             cue.reply_safe
+               ? `<div class="reply-box" style="margin-bottom:8px;"><strong>稳妥接话：</strong>${escapeHtml(
+                   cue.reply_safe
+                 )}</div>`
+               : ''
+           }
+           ${
+             cue.reply_followup
+               ? `<div class="reply-box"><strong>深入追问：</strong>${escapeHtml(
+                   cue.reply_followup
+                 )}</div>`
+               : ''
+           }
+         </div>`
+      : '';
+
+  const sourcesHtml =
+    sources.length > 0
+      ? `<div class="cue-sources">
+           <span>参考来源：</span>
+           ${sources
+             .map(
+               (s) =>
+                 `<a href="${escapeHtml(s.uri)}" target="_blank" rel="noopener">${escapeHtml(
+                   s.title
+                 )}</a>`
+             )
+             .join(' · ')}
+         </div>`
+      : '';
+
+  const card = document.createElement('article');
+  card.className = 'cue-card';
+  card.innerHTML = `
+    <div class="cue-header">
+      <div class="cue-topic">💡 ${escapeHtml(cue.topic || '实时解答')}</div>
+      <div class="cue-time">${formatTime(Date.now())}</div>
+    </div>
+    <div class="cue-section">
+      <h4>一句话白话解释</h4>
+      <p>${escapeHtml(cue.plain_explanation || '')}</p>
+    </div>
+    ${pointsHtml}
+    ${repliesHtml}
+    ${sourcesHtml}
+  `;
+
+  copilotBody.prepend(card);
+  copilotBody.scrollTop = 0;
+}
+
+// ============================================================
+// Event Listeners
+// ============================================================
+
+btnListen.addEventListener('click', async () => {
+  if (!isListening) {
+    if (settings.asrProvider === 'gemini' && !settings.geminiKey) {
+      showToast('请先在设置里填写 Gemini API Key', 3000);
+      openSettings();
+      return;
+    }
+    if (settings.asrProvider === 'openai' && !settings.openaiKey) {
+      showToast('请先在设置里填写 OpenAI API Key', 3000);
+      openSettings();
+      return;
+    }
+    try {
+      await ensureMicStream();
+      await requestWakeLock();
+      isListening = true;
+      btnListen.textContent = '⏹ 停止监听';
+      btnListen.className = 'btn btn-danger';
+      statusDot.className = 'brand-dot listening';
+      statusPill.textContent = '监听中…';
+      showToast('已开始实时监听，屏幕将保持常亮');
+    } catch (err) {
+      showToast(err.message, 4500);
+    }
+  } else {
+    flushSpeechSegment();
+    isListening = false;
+    stopMicStream();
+    await releaseWakeLock();
+    btnListen.textContent = '▶ 开始监听';
+    btnListen.className = 'btn btn-primary';
+    statusDot.className = 'brand-dot';
+    statusPill.textContent = '已停止监听';
+    levelBar.style.width = '0%';
+  }
+});
+
+btnFlushNow.addEventListener('click', () => {
+  if (speechActive) {
+    flushSpeechSegment();
+  } else {
+    showToast('当前没有正在录制的语音片段');
+  }
+});
+
+btnClearLog.addEventListener('click', () => {
+  transcripts = [];
+  renderTranscripts();
+});
+
+btnClearCards.addEventListener('click', () => {
+  copilotBody.innerHTML = `<div class="empty-hint">已清空提词卡，点下方按钮随时生成。</div>`;
+});
+
+btnTrigger.addEventListener('click', () => triggerCopilot());
+
+quickTopicInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    triggerCopilot();
+  }
+});
+
+// Spacebar shortcut (when not typing in an input) for Bluetooth keyboard / clicker
+window.addEventListener('keydown', (e) => {
+  if (
+    e.code === 'Space' &&
+    document.activeElement.tagName !== 'INPUT' &&
+    document.activeElement.tagName !== 'TEXTAREA' &&
+    !enrollModal.classList.contains('open') &&
+    !settingsModal.classList.contains('open')
+  ) {
+    e.preventDefault();
+    triggerCopilot();
+  }
+});
+
+transcriptList.addEventListener('click', (e) => {
+  const toggleId = e.target.getAttribute('data-toggle');
+  if (toggleId) {
+    const item = transcripts.find((u) => u.id === toggleId);
+    if (item) {
+      item.speaker = item.speaker === 'me' ? 'other' : 'me';
+      renderTranscripts();
+      showToast(`已手动改为「${item.speaker === 'me' ? '我' : '别人'}」`);
+    }
+    return;
+  }
+  const askId = e.target.getAttribute('data-ask');
+  if (askId) {
+    triggerCopilot(askId);
+  }
+});
+
+// Enroll Modal
+btnEnroll.addEventListener('click', () => {
+  updateBadges();
+  enrollModal.classList.add('open');
+});
+btnCloseEnroll.addEventListener('click', () => enrollModal.classList.remove('open'));
+btnStartEnroll.addEventListener('click', runVoiceprintEnrollment);
+btnClearVP.addEventListener('click', () => {
+  voiceprintProfile = null;
+  localStorage.removeItem(STORAGE_KEYS.voiceprint);
+  enrollProgress.style.width = '0%';
+  updateBadges();
+  showToast('已清除本地声纹');
+});
+vpThreshold.addEventListener('input', () => {
+  settings.vpThreshold = Number(vpThreshold.value);
+  vpThresholdVal.textContent = settings.vpThreshold.toFixed(2);
+  saveJSON(STORAGE_KEYS.settings, settings);
+});
+
+// Settings Modal
+function openSettings() {
+  $('asrProvider').value = settings.asrProvider;
+  $('llmProvider').value = settings.llmProvider;
+  $('geminiKey').value = settings.geminiKey;
+  $('openaiKey').value = settings.openaiKey;
+  $('deepseekKey').value = settings.deepseekKey;
+  $('meetingContext').value = settings.meetingContext;
+  $('vadSilenceMs').value = String(settings.vadSilenceMs);
+  settingsModal.classList.add('open');
+}
+
+btnSettings.addEventListener('click', openSettings);
+btnCloseSettings.addEventListener('click', () => settingsModal.classList.remove('open'));
+btnSaveSettings.addEventListener('click', () => {
+  settings.asrProvider = $('asrProvider').value;
+  settings.llmProvider = $('llmProvider').value;
+  settings.geminiKey = $('geminiKey').value.trim();
+  settings.openaiKey = $('openaiKey').value.trim();
+  settings.deepseekKey = $('deepseekKey').value.trim();
+  settings.meetingContext = $('meetingContext').value.trim();
+  settings.vadSilenceMs = Number($('vadSilenceMs').value) || 1200;
+  saveJSON(STORAGE_KEYS.settings, settings);
+  updateBadges();
+  settingsModal.classList.remove('open');
+  showToast('设置已保存');
+});
+
+// Init
+updateBadges();
