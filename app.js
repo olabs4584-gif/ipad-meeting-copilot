@@ -1,5 +1,6 @@
-import { Resampler, Segmenter, dropRepeat, rms } from './audio.js?v=10';
-import { explain, gemini, resetEndpoint, transcribe } from './ai.js?v=10';
+import { Resampler, rms } from './audio.js?v=11';
+import { explain, request } from './ai.js?v=11';
+import { connect, session } from './realtime.js?v=11';
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => {
@@ -24,31 +25,21 @@ const save = (key, value) => {
   }
 };
 
-const SETTINGS = 'mc_settings_v1'; // 沿用旧版，已填的 Key 不用重填
+const SETTINGS = 'mc_live_settings_v1';
 const CARDS = 'mc_cards_v1';
-const FIELDS = ['asrProvider', 'asrLanguage', 'llmProvider', 'vadSilenceMs', 'meetingContext', 'geminiKey', 'openaiKey', 'deepseekKey'];
+const FIELDS = ['asrLanguage', 'llmProvider', 'vadSilenceMs', 'meetingContext'];
+const old = load('mc_settings_v1', {});
 const settings = {
-  asrProvider: 'gemini-lite',
-  asrLanguage: 'auto',
-  llmProvider: 'gemini-flash',
-  vadSilenceMs: 1200,
-  meetingContext: '',
-  geminiKey: '',
-  openaiKey: '',
-  deepseekKey: '',
-  ...load(SETTINGS, {}),
+  asrLanguage: old.asrLanguage || 'auto', llmProvider: 'web',
+  vadSilenceMs: 600, meetingContext: old.meetingContext || '',
+  ...load(SETTINGS, {}), pair: '',
 };
-if (settings.asrProvider === 'gemini') settings.asrProvider = 'gemini-lite'; // 旧版的写法
-try {
-  localStorage.removeItem('mc_voiceprint_v1'); // 不再使用声纹，清掉旧数据
-} catch {
-  // 浏览器不允许存储
-}
+try { settings.pair = sessionStorage.getItem('mc_pair') || ''; } catch {}
 
 let lines = []; // {id, text, state: 'wait' | 'ok' | 'fail', note}
 let cards = load(CARDS, []);
 let seq = 0;
-let queue = Promise.resolve();
+
 let mic = null; // {ctx, stream, source, node, seg}
 let lock = null;
 let starting = false;
@@ -57,37 +48,22 @@ const say = (text = '') => ($('msg').textContent = text);
 
 // ---------- 听 ----------
 
-function onSegment(samples, { overlapped }) {
+function addLine() {
   const line = { id: ++seq, text: '', state: 'wait' };
+  line.done = new Promise(resolve => { line.finish = resolve; });
   lines.push(line);
   if (lines.length > 80) lines.shift();
   drawLines();
-  queue = queue.then(async () => {
-    const done = lines.filter((l) => l.state === 'ok' && l.id < line.id).map((l) => l.text);
-    const last = done[done.length - 1] || '';
-    try {
-      let text = await transcribe(settings, samples, done.slice(-2).join('\n').slice(-300));
-      if (overlapped) text = dropRepeat(last, text);
-      // 遇到噪声时模型偶尔会照抄上文
-      if (!text || (text.length >= 6 && text === last)) lines = lines.filter((l) => l !== line);
-      else Object.assign(line, { text, state: 'ok' });
-    } catch (e) {
-      Object.assign(line, { state: 'fail', note: e.message });
-      say(`这一段没转写成功。${e.message}`);
-    }
-    drawLines();
-  });
+  return line;
 }
 
 async function listen() {
   if (mic || starting) return;
-  if (settings.asrProvider === 'openai' ? !settings.openaiKey : !settings.geminiKey) {
-    openSettings();
-    $('test').textContent = '先填写一个 API Key 才能开始听。';
-    return;
-  }
+  if (!settings.pair) return openSettings();
   starting = true;
+  drawControls();
   say();
+  let seg;
   let stream;
   let ctx;
   try {
@@ -98,10 +74,13 @@ async function listen() {
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: false, autoGainControl: true },
     });
     await resumed;
-    const seg = new Segmenter(onSegment, { silence: Number(settings.vadSilenceMs) / 1000 || 1.2 });
-    const resampler = new Resampler(ctx.sampleRate);
+    seg = await connect(settings, addLine, drawLines, message => {
+      if (mic?.seg === seg) { halt(); say(message); }
+    });
+    if (stream.getAudioTracks()[0].readyState === 'ended') throw new Error('麦克风已关闭，请重试。');
+    const resampler = new Resampler(ctx.sampleRate, 24000);
     const source = ctx.createMediaStreamSource(stream);
-    const node = ctx.createScriptProcessor(4096, 1, 1);
+    const node = ctx.createScriptProcessor(2048, 1, 1);
     node.onaudioprocess = (e) => {
       const x = resampler.push(e.inputBuffer.getChannelData(0));
       $('level').style.transform = `scaleX(${Math.min(1, rms(x) * 12)})`;
@@ -116,6 +95,7 @@ async function listen() {
     mic = { ctx, stream, source, node, seg };
     keepAwake();
   } catch (e) {
+    seg?.stop();
     stream?.getTracks().forEach((t) => t.stop());
     ctx?.close().catch(() => {});
     say(e.name === 'NotAllowedError' ? '没有允许使用麦克风。请在浏览器的网站设置里打开。' : e.name === 'NotFoundError' ? '找不到麦克风。' : e.message);
@@ -129,7 +109,7 @@ function halt() {
   if (!mic) return;
   const m = mic;
   mic = null;
-  m.seg.flush();
+  m.seg.stop();
   m.node.onaudioprocess = null;
   m.node.disconnect();
   m.source.disconnect();
@@ -163,7 +143,7 @@ document.addEventListener('visibilitychange', () => {
 
 /** 按键前那段话：最近一段太短就往前补。 */
 function passage(upTo = Infinity) {
-  const ok = lines.filter((l) => l.state === 'ok' && l.id <= upTo).map((l) => l.text);
+  const ok = lines.filter((l) => l.state !== 'fail' && l.text && l.id <= upTo).map((l) => l.text);
   let i = ok.length;
   let heard = '';
   while (i > 0 && heard.length < 40) heard = ok[--i] + (heard ? `\n${heard}` : '');
@@ -171,19 +151,18 @@ function passage(upTo = Infinity) {
 }
 
 async function askNow() {
-  const card = { id: ++seq, busy: '正在听完最后一句…' };
   mic?.seg.flush();
-  const upTo = card.id + 1; // 刚切下的那一段也算在内
-  if (!lines.length) {
-    say('还没听到内容。可以在右下角打字查。');
-    return;
-  }
+  const last = lines.at(-1);
+  if (!last) return say('还没听到内容。可以在右下角打字查。');
+  const card = { id: ++seq, busy: '正在听完最后一句…' };
   say();
   cards.unshift(card);
   drawCards(true);
-  // 等刚说完的那句转写出来再查
-  await Promise.race([queue, new Promise((r) => setTimeout(r, 12000))]);
-  Object.assign(card, passage(upTo));
+  const pending = lines.filter(l => l.state === 'wait');
+  let timer;
+  await Promise.race([Promise.all(pending.map(l => l.done)), new Promise(r => { timer = setTimeout(r, 2200); })]);
+  clearTimeout(timer);
+  if (last.text && last.state !== 'fail') Object.assign(card, passage(last.id));
   if (!card.heard) {
     cards = cards.filter((c) => c !== card);
     drawCards();
@@ -229,21 +208,23 @@ function saveCards() {
 // ---------- 画面 ----------
 
 function drawControls() {
-  $('go').textContent = mic ? '查这段' : '开始听';
+  $('go').disabled = starting;
+  $('go').textContent = starting ? '连接中…' : mic ? '查这段' : '开始听';
   $('stop').hidden = !mic;
-  $('state').textContent = mic ? '正在听' : '没有在听';
+  $('state').textContent = starting ? '正在连接 OpenAI' : mic ? '正在听' : '没有在听';
 }
 
 function drawLines() {
   const box = $('heard');
   box.replaceChildren();
-  if (!lines.length) box.append(el('p', '', mic ? '在听了，说完一句就会出现在这里。' : '听到的话会分段出现在这里，点任意一段也能查。'));
+  if (!lines.length) box.append(el('p', '', mic ? '正在实时转写，说话时这里会显示字幕。' : '听到的话会分段出现在这里，点任意一段也能查。'));
   lines.slice(-20).forEach((l, i, a) => {
-    if (l.state !== 'ok') {
+    if (!l.text || l.state === 'fail') {
+      if (l.state === 'ok') return;
       box.append(el('p', l.state === 'fail' ? 'warn' : '', l.state === 'fail' ? '这一段没转写成功' : '转写中…'));
       return;
     }
-    const b = el('button', i === a.length - 1 ? 'now' : '', l.text);
+    const b = el('button', i === a.length - 1 ? 'now' : '', l.text + (l.state === 'wait' ? '…' : l.state === 'partial' ? '（未完）' : ''));
     b.onclick = () => {
       const card = { id: ++seq, heard: l.text, before: passage(l.id - 1).heard };
       cards.unshift(card);
@@ -262,8 +243,8 @@ function drawCards(top) {
     const d = el('div', 'empty');
     d.append(
       el('h2', '', '听到不懂的，按一下红色按钮'),
-      el('p', '', '先按「开始听」。它会一直听，按停顿自动分段；你按下时，才去查刚才那段话。'),
-      el('p', '', '听到的原话不会保存，查过的词只留在这台设备上。'),
+      el('p', '', '先按「开始听」。说话时会显示字幕，按下红钮才会查询。'),
+      el('p', '', '音频会传给 OpenAI。浏览器只保存查过的卡片，不保存原话。'),
       el('p', '', '开始前，请先告诉对方你开着它。')
     );
     box.append(d);
@@ -329,6 +310,7 @@ $('go').onclick = go;
 $('stop').onclick = halt;
 $('ask').onsubmit = (e) => {
   e.preventDefault();
+  if (!settings.pair) return openSettings();
   const t = $('q').value.trim();
   if (!t) return;
   $('q').value = '';
@@ -342,6 +324,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 function openSettings() {
+  $('pair').value = settings.pair;
   for (const f of FIELDS) $(f).value = String(settings[f]);
   $('test').textContent = '';
   if (!$('settings').open) $('settings').showModal();
@@ -351,18 +334,19 @@ $('close').onclick = () => $('settings').close();
 $('form').onsubmit = (e) => {
   e.preventDefault();
   for (const f of FIELDS) settings[f] = $(f).value.trim();
-  settings.vadSilenceMs = Number(settings.vadSilenceMs) || 1200;
-  if (mic) mic.seg.silence = settings.vadSilenceMs / 1000;
-  resetEndpoint();
-  say(save(SETTINGS, settings) ? '' : '浏览器不允许保存，关掉页面后要重填设置。');
+  settings.vadSilenceMs = Number(settings.vadSilenceMs) || 600;
+  settings.pair = $('pair').value.trim();
+  try { sessionStorage.setItem('mc_pair', settings.pair); } catch {}
+  save(SETTINGS, Object.fromEntries(FIELDS.map(k => [k, settings[k]])));
+  say(mic ? '重新开始听后，新的转写设置生效。' : '');
   $('settings').close();
 };
 $('tryKey').onclick = async () => {
   $('test').textContent = '正在测试…';
-  resetEndpoint();
   try {
-    await gemini($('geminiKey').value.trim(), 'gemini-3.5-flash-lite', { contents: [{ role: 'user', parts: [{ text: '回复 OK' }] }] }, 15000);
-    $('test').textContent = '可以用，记得保存。';
+    const test = { ...settings, pair: $('pair').value.trim() };
+    await request(test, 'realtime/client_secrets', { session: session(test) });
+    $('test').textContent = '已获取实时转写凭证，记得保存。';
   } catch (e) {
     $('test').textContent = e.message;
   }

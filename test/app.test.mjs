@@ -1,0 +1,53 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+
+test('query during speech freezes the turn, keeps listening and releases mic on stop', async()=>{
+  const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
+  const element=()=>({style:{},children:[],append(...nodes){this.children.push(...nodes)},replaceChildren(){this.children=[]}});
+  const ui=Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(m=>[m[1],element()]));
+  global.document={getElementById:id=>ui[id],createElement:element,addEventListener(){}};
+  global.sessionStorage={getItem:()=>'pair'};
+  let processor,ws,stopped=false,query;
+  const track={stop(){stopped=true}};
+  navigator.mediaDevices={getUserMedia:async()=>({getTracks:()=>[track],getAudioTracks:()=>[track]})};
+  const node={connect(){},disconnect(){}};
+  global.window={AudioContext:class{
+    sampleRate=24000;
+    resume(){}
+    async close(){}
+    createMediaStreamSource(){return node}
+    createScriptProcessor(){return processor={...node}}
+  }};
+  global.WebSocket=class{
+    readyState=1;
+    constructor(){ws=this;queueMicrotask(()=>this.onopen())}
+    send(data){if(JSON.parse(data).type==='session.update')this.emit('session.updated')}
+    emit(type,item_id,extra){this.onmessage({data:JSON.stringify({type,item_id,...extra})})}
+    close(){this.readyState=3}
+  };
+  global.fetch=async(url,opts)=>{
+    if(url.endsWith('responses'))query=JSON.parse(opts.body).input;
+    return {ok:true,json:async()=>({value:'short',output:[{content:[{type:'output_text',text:'{"term":"拱"}'}]}]})};
+  };
+  await import('../app.js');
+  await ui.go.onclick();
+  const talk=()=>processor.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(2048).fill(0.1)}});
+  const prefix='conversation.item.input_audio_transcription.';
+  talk();
+  ws.emit(prefix+'delta','1',{delta:'拱'});
+  assert.equal(ui.heard.children.at(-1).textContent,'拱…');
+  const pending=ui.go.onclick();
+  ws.emit('input_audio_buffer.committed','1');
+  talk();
+  ws.emit(prefix+'delta','2',{delta:'玻璃'});
+  ws.emit(prefix+'completed','1',{transcript:'拱券'});
+  await pending;
+  assert.match(query,/拱券/);
+  assert.doesNotMatch(query,/玻璃/);
+  ui.stop.onclick();
+  assert.ok(stopped);
+  ws.emit('input_audio_buffer.committed','2');
+  ws.emit(prefix+'completed','2',{transcript:'玻璃'});
+  assert.equal(ws.readyState,3);
+});

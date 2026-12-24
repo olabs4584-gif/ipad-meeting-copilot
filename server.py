@@ -10,7 +10,12 @@ import os
 import socket
 import ssl
 import subprocess
-import sys
+import getpass
+import json
+import secrets
+import urllib.request
+import urllib.error
+from urllib.parse import urlsplit
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -59,6 +64,67 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(BASE_DIR), **kwargs)
 
+    assets = {"/", "/index.html", "/styles.css", "/manifest.json", "/icon.svg",
+              "/app.js", "/audio.js", "/ai.js", "/realtime.js"}
+
+    def send_head(self):
+        if urlsplit(self.path).path not in self.assets:
+            self.send_error(404)
+            return None
+        return super().send_head()
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path not in ("/api/realtime/client_secrets", "/api/responses"):
+            return self.send_error(404)
+        if not secrets.compare_digest(self.headers.get("Authorization", "").encode(),
+                                      ("Bearer " + self.server.pair).encode()):
+            return self.send_error(403)
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            if not 0 < n <= 32768:
+                return self.send_error(413)
+            body = json.loads(self.rfile.read(n))
+            if self.path.endswith("responses"):
+                data = dict(model="gpt-5.4-mini", input=str(body["input"])[:6000],
+                            max_output_tokens=min(3000, int(body["max_output_tokens"])),
+                            reasoning={"effort": "none"}, store=False)
+                if body.get("tools"):
+                    data.update(tools=[{"type": "web_search"}], tool_choice="required")
+            else:
+                config = body["session"]
+                trans = config["audio"]["input"]["transcription"]
+                if config["type"] != "transcription" or trans["model"] != "gpt-live-transcribe":
+                    return self.send_error(400)
+                data = {"session": config}
+        except (KeyError, TypeError, ValueError):
+            return self.send_error(400)
+        req = urllib.request.Request("https://api.openai.com/v1/" + self.path[5:],
+            data=json.dumps(data).encode(), headers={
+                "Authorization": "Bearer " + self.server.api_key,
+                "Content-Type": "application/json",
+            })
+        try:
+            with urllib.request.urlopen(req, timeout=55) as res:
+                result = json.load(res)
+                if "session" in data:
+                    result = {"value": result["value"]}
+                self.reply(200, json.dumps(result).encode())
+        except urllib.error.HTTPError as exc:
+            message = {401: "请检查 Mac 上的 OpenAI API Key", 403: "请检查项目的模型访问权限",
+                       429: "请检查 API 余额与速率限制"}.get(exc.code, "请检查模型权限和请求设置")
+            self.reply(exc.code, json.dumps({"error": {"message": f"OpenAI {exc.code} · {message}"}}).encode())
+        except (OSError, ValueError, KeyError):
+            self.reply(502, b'{"error":{"message":"OpenAI connection failed"}}')
+
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
@@ -69,6 +135,11 @@ def main():
     ensure_self_signed_cert(lan_ip)
 
     httpd = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), QuietHandler)
+    httpd.api_key = os.environ.get("OPENAI_API_KEY") or getpass.getpass("输入 OpenAI API Key（输入时不显示）: ").strip()
+    if not httpd.api_key:
+        raise SystemExit("未输入 API Key。")
+    httpd.pair = secrets.token_hex(6)
+    print(f"本次配对码（请勿分享）  {httpd.pair}")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certfile=str(CERT_FILE), keyfile=str(KEY_FILE))
     httpd.socket = context.wrap_socket(httpd.socket, server_side=True)

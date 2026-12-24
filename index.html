@@ -9,7 +9,7 @@
   <link rel="manifest" href="manifest.json">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icon.svg">
-  <link rel="stylesheet" href="styles.css?v=10">
+  <link rel="stylesheet" href="styles.css?v=11">
 </head>
 <body>
   <header>
@@ -29,35 +29,27 @@
   <dialog id="settings" aria-labelledby="st">
     <form id="form">
       <h2 id="st">设置</h2>
-      <label>Gemini API Key
-        <span class="pair"><input id="geminiKey" type="password" autocomplete="off"><button type="button" class="pill" id="tryKey">测试</button></span>
+      <label>Mac 配对码
+        <span class="pair"><input id="pair" type="password" autocomplete="off" required maxlength="12"><button type="button" class="pill" id="tryKey">测试</button></span>
       </label>
+      <p class="small">配对码在启动器终端里。API Key 只在 Mac 上输入。</p>
       <p id="test" role="status"></p>
       <label>说话的语言
         <select id="asrLanguage"><option value="auto">自动，可混用多种语言</option><option value="zh">普通话为主</option><option value="yue">粤语为主</option><option value="en">英语为主</option></select>
       </label>
-      <label>转写模型
-        <select id="asrProvider"><option value="gemini-lite">Gemini 3.5 Flash-Lite，较快</option><option value="gemini-flash">Gemini 3.5 Flash，听不准时换这个</option><option value="openai">OpenAI Whisper</option></select>
-      </label>
+      <p>实时转写 · GPT Live Transcribe</p>
       <label>解释模型
-        <select id="llmProvider"><option value="gemini-flash">Gemini 3.5 Flash-Lite，联网搜索</option><option value="gemini-pro">Gemini 3.5 Flash，联网搜索</option><option value="openai-mini">GPT-4o mini，不联网</option><option value="openai-4o">GPT-4o，不联网</option><option value="deepseek">DeepSeek，不联网</option></select>
+        <select id="llmProvider"><option value="web">GPT-5.4 mini，联网搜索</option><option value="local">GPT-5.4 mini，不联网</option></select>
       </label>
       <label>停顿多久算一段
-        <select id="vadSilenceMs"><option value="900">0.9 秒</option><option value="1200">1.2 秒</option><option value="1600">1.6 秒</option></select>
+        <select id="vadSilenceMs"><option value="400">0.4 秒</option><option value="600">0.6 秒</option><option value="900">0.9 秒</option></select>
       </label>
       <label>常聊的话题，可以不填
         <input id="meetingContext" placeholder="例如：创业、投资、室内设计" autocomplete="off">
       </label>
-      <label>OpenAI API Key，选了它才需要
-        <input id="openaiKey" type="password" autocomplete="off">
-      </label>
-      <label>DeepSeek API Key，选了它才需要
-        <input id="deepseekKey" type="password" autocomplete="off">
-      </label>
-      <p class="small">Key 只存在这台设备的浏览器里。</p>
       <div class="row"><button class="pill main">保存</button><button type="button" class="pill" id="close">取消</button></div>
     </form>
   </dialog>
-  <script type="module" src="app.js?v=10"></script>
+  <script type="module" src="app.js?v=11"></script>
 </body>
 </html>
