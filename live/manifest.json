@@ -1,0 +1,11 @@
+{
+  "name": "聊天提词板",
+  "short_name": "聊天提词板",
+  "description": "一直听，按一下红色按钮，就解释刚才那段话里的生僻概念",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
