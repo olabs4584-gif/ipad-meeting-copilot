@@ -1,6 +1,6 @@
-import { Resampler, rms } from './audio.js?v=11';
-import { explain, request } from './ai.js?v=11';
-import { connect, session } from './realtime.js?v=11';
+import { Resampler, rms } from './audio.js?v=12';
+import { explain, request } from './ai.js?v=12';
+import { connect, session } from './realtime.js?v=12';
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => {
@@ -32,7 +32,7 @@ const old = load('mc_settings_v1', {});
 const settings = {
   asrLanguage: old.asrLanguage || 'auto', llmProvider: 'web',
   vadSilenceMs: 600, meetingContext: old.meetingContext || '',
-  ...load(SETTINGS, {}), pair: '',
+  ...load(SETTINGS, {}), pair: '', openaiKey: '',
 };
 try { settings.pair = sessionStorage.getItem('mc_pair') || ''; } catch {}
 
@@ -59,7 +59,8 @@ function addLine() {
 
 async function listen() {
   if (mic || starting) return;
-  if (!settings.pair) return openSettings();
+  if (!settings.pair && !settings.openaiKey) return openSettings();
+  $('open').disabled = true;
   starting = true;
   drawControls();
   say();
@@ -100,6 +101,7 @@ async function listen() {
     ctx?.close().catch(() => {});
     say(e.name === 'NotAllowedError' ? '没有允许使用麦克风。请在浏览器的网站设置里打开。' : e.name === 'NotFoundError' ? '找不到麦克风。' : e.message);
   }
+  $('open').disabled = false;
   starting = false;
   drawControls();
   drawLines();
@@ -310,7 +312,7 @@ $('go').onclick = go;
 $('stop').onclick = halt;
 $('ask').onsubmit = (e) => {
   e.preventDefault();
-  if (!settings.pair) return openSettings();
+  if (!settings.pair && !settings.openaiKey) return openSettings();
   const t = $('q').value.trim();
   if (!t) return;
   $('q').value = '';
@@ -323,19 +325,45 @@ document.addEventListener('keydown', (e) => {
   go();
 });
 
+function showMode() {
+  const direct = $('mode').value === 'direct';
+  $('directBox').hidden = !direct;
+  $('macBox').hidden = direct;
+  $('test').textContent = '';
+}
+$('mode').onchange = showMode;
+function credentials() {
+  const direct = $('mode').value === 'direct';
+  const openaiKey = direct ? $('openaiKey').value.trim() : '';
+  const pair = direct ? '' : $('pair').value.trim();
+  if (direct && !/^sk-[!-~]+$/.test(openaiKey)) throw new Error('请输入以 sk- 开头的 OpenAI API Key。');
+  if (!direct && !/^[0-9a-f]{12}$/.test(pair)) throw new Error('请输入 Mac 上的 12 位配对码。');
+  return {openaiKey, pair};
+}
 function openSettings() {
+  $('mode').value = settings.pair ? 'mac' : 'direct';
+  showMode();
+  $('openaiKey').value = settings.openaiKey;
   $('pair').value = settings.pair;
   for (const f of FIELDS) $(f).value = String(settings[f]);
   $('test').textContent = '';
   if (!$('settings').open) $('settings').showModal();
 }
 $('open').onclick = openSettings;
+$('settings').onclose = () => { $('openaiKey').value = $('pair').value = ''; };
+$('forget').onclick = () => {
+  halt();
+  settings.openaiKey = settings.pair = $('openaiKey').value = $('pair').value = '';
+  try { sessionStorage.removeItem('mc_pair'); } catch {}
+  $('test').textContent = '本页凭证已清除。';
+};
 $('close').onclick = () => $('settings').close();
 $('form').onsubmit = (e) => {
   e.preventDefault();
+  try { Object.assign(settings, credentials()); }
+  catch (err) { $('test').textContent = err.message; return; }
   for (const f of FIELDS) settings[f] = $(f).value.trim();
   settings.vadSilenceMs = Number(settings.vadSilenceMs) || 600;
-  settings.pair = $('pair').value.trim();
   try { sessionStorage.setItem('mc_pair', settings.pair); } catch {}
   save(SETTINGS, Object.fromEntries(FIELDS.map(k => [k, settings[k]])));
   say(mic ? '重新开始听后，新的转写设置生效。' : '');
@@ -344,7 +372,7 @@ $('form').onsubmit = (e) => {
 $('tryKey').onclick = async () => {
   $('test').textContent = '正在测试…';
   try {
-    const test = { ...settings, pair: $('pair').value.trim() };
+    const test = { ...settings, ...credentials() };
     await request(test, 'realtime/client_secrets', { session: session(test) });
     $('test').textContent = '已获取实时转写凭证，记得保存。';
   } catch (e) {

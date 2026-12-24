@@ -1,5 +1,5 @@
-import { rms } from './audio.js?v=11';
-import { request } from './ai.js?v=11';
+import { rms } from './audio.js?v=12';
+import { request } from './ai.js?v=12';
 
 export function session(s) {
   const transcription = { model: 'gpt-live-transcribe', delay: 'low' };

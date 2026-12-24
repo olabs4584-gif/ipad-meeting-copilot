@@ -2,13 +2,19 @@ export async function request(s, path, body) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), path === 'responses' ? 60000 : 15000);
   try {
-    const r = await fetch('/api/' + path, {
+    const direct = Boolean(s.openaiKey);
+    if (!direct && !s.pair) throw new Error('请先在设置里填写 OpenAI API Key。');
+    const base = direct ? 'https://api.openai.com/v1/' : '/api/';
+    const r = await fetch(base + path, {
+      redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer',
       method: 'POST', signal: ctl.signal, headers: {
-        'Content-Type': 'application/json', Authorization: 'Bearer ' + s.pair,
+        'Content-Type': 'application/json', Authorization: 'Bearer ' + (s.openaiKey || s.pair),
       }, body: JSON.stringify(body),
     });
-    if (r.status === 403) throw new Error('请在设置里填写 Mac 终端显示的配对码。');
-    if (r.status === 404 || r.status === 405) throw new Error('请使用 Mac 启动器显示的网址。');
+    if (!direct && r.status === 403) throw new Error('请在设置里填写 Mac 终端显示的配对码。');
+    if (!direct && (r.status === 404 || r.status === 405)) throw new Error('请使用 Mac 启动器显示的网址。');
+    if (r.status === 401) throw new Error('OpenAI API Key 无效，请重新填写。');
+    if (r.status === 429) throw new Error('请检查 OpenAI API 余额和使用频率。');
     const data = await r.json();
     if (!r.ok || data.error) throw new Error(data.error?.message || '请求失败 ' + r.status);
     return data;

@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://api.openai.com wss://api.openai.com; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -9,7 +10,7 @@
   <link rel="manifest" href="manifest.json">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icon.svg">
-  <link rel="stylesheet" href="styles.css?v=11">
+  <link rel="stylesheet" href="styles.css?v=12">
 </head>
 <body>
   <header>
@@ -29,10 +30,20 @@
   <dialog id="settings" aria-labelledby="st">
     <form id="form">
       <h2 id="st">设置</h2>
-      <label>Mac 配对码
-        <span class="pair"><input id="pair" type="password" autocomplete="off" required maxlength="12"><button type="button" class="pill" id="tryKey">测试</button></span>
+      <label>连接方式
+        <select id="mode"><option value="direct">iPad 独立使用</option><option value="mac">Mac 配对</option></select>
       </label>
-      <p class="small">配对码在启动器终端里。API Key 只在 Mac 上输入。</p>
+      <div id="directBox">
+        <label>OpenAI API Key
+          <input id="openaiKey" type="password" placeholder="sk-…" autocomplete="off" autocapitalize="none" spellcheck="false">
+        </label>
+        <p class="small">仅在自己的设备上使用。密钥直接发给 OpenAI，不写入本地存储。刷新后需重填。</p>
+      </div>
+      <div id="macBox" hidden>
+        <label>Mac 配对码<input id="pair" type="password" autocomplete="off" maxlength="12"></label>
+        <p class="small">请用 Mac 启动器显示的网址和配对码。</p>
+      </div>
+      <div class="row"><button type="button" class="pill" id="tryKey">测试连接</button><button type="button" class="pill" id="forget">清除凭证</button></div>
       <p id="test" role="status"></p>
       <label>说话的语言
         <select id="asrLanguage"><option value="auto">自动，可混用多种语言</option><option value="zh">普通话为主</option><option value="yue">粤语为主</option><option value="en">英语为主</option></select>
@@ -50,6 +61,6 @@
       <div class="row"><button class="pill main">保存</button><button type="button" class="pill" id="close">取消</button></div>
     </form>
   </dialog>
-  <script type="module" src="app.js?v=11"></script>
+  <script type="module" src="app.js?v=12"></script>
 </body>
 </html>

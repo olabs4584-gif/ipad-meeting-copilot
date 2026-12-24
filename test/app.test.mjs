@@ -51,3 +51,45 @@ test('query during speech freezes the turn, keeps listening and releases mic on 
   ws.emit(prefix+'completed','2',{transcript:'玻璃'});
   assert.equal(ws.readyState,3);
 });
+
+test('standalone settings, captions and search use OpenAI directly without persisting the key',async()=>{
+  const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
+  const ui=Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(m=>[m[1],{value:'',style:{},children:[],append(){},replaceChildren(){}}]));
+  document.getElementById=id=>ui[id];
+  ui.settings.showModal=()=>{ui.settings.open=true};
+  ui.settings.close=()=>{ui.settings.open=false;ui.settings.onclose()};
+  const writes=[],urls=[];
+  global.localStorage=global.sessionStorage={getItem:()=>null,setItem:(k,v)=>writes.push([k,v])};
+  global.fetch=async(url,options)=>{
+    assert.equal(options.headers.Authorization,'Bearer sk-test-only');
+    assert.equal(options.redirect,'error');
+    urls.push(url);
+    return {ok:true,json:async()=>({value:'short',output:[{content:[{type:'output_text',text:'{"term":"梁"}'}]}]})};
+  };
+  global.WebSocket=class{
+    readyState=1;
+    constructor(url,protocols){
+      assert.equal(protocols[1],'openai-insecure-api-key.short');
+      queueMicrotask(()=>this.onopen());
+    }
+    send(){this.onmessage({data:'{"type":"session.updated"}'})}
+    close(){}
+  };
+  await import('../app.js?direct');
+  await ui.go.onclick();
+  assert.equal(ui.mode.value,'direct');
+  ui.openaiKey.value='sk-test-only';
+  await ui.tryKey.onclick();
+  ui.form.onsubmit({preventDefault(){}});
+  assert.equal(ui.openaiKey.value,'');
+  await ui.go.onclick();
+  assert.equal(ui.go.textContent,'查这段');
+  ui.q.value='梁';
+  ui.q.blur=()=>{};
+  ui.ask.onsubmit({preventDefault(){}});
+  await new Promise(r=>setImmediate(r));
+  assert.deepEqual(urls,['realtime/client_secrets','realtime/client_secrets','responses'].map(path=>'https://api.openai.com/v1/'+path));
+  assert.doesNotMatch(JSON.stringify(writes),/sk-test-only/);
+  ui.forget.onclick();
+  assert.equal(ui.go.textContent,'开始听');
+});

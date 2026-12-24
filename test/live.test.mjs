@@ -42,11 +42,11 @@ test('web citations, alternative terms and detailed non-search explanations',asy
       text:'{"term":"拱","alts":["梁"],"more":"详细说明"}',
       annotations:[{type:'url_citation',url:'https://example.org'},{type:'url_citation',url:'javascript:bad'}]}]}]})};
   };
-  const card=await explain({llmProvider:'web'},{heard:'拱和梁'});
+  const card=await explain({pair:'mock',llmProvider:'web'},{heard:'拱和梁'});
   assert.equal(card.sources.length,1);
   assert.equal(card.alts[0],'梁');
   assert.equal(calls[0].tools[0].type,'web_search');
-  assert.equal((await explain({llmProvider:'local'},{term:'梁',deep:true})).more,'详细说明');
+  assert.equal((await explain({pair:'mock',llmProvider:'local'},{term:'梁',deep:true})).more,'详细说明');
   assert.equal(calls[1].tools,undefined);
   assert.match(calls[1].input,/梁/);
 });
