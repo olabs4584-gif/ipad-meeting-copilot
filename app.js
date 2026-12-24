@@ -26,6 +26,16 @@ const save = (key, value) => {
 };
 
 const SETTINGS = 'mc_live_settings_v1';
+const KEY = 'mc_live_openai_key_v1';
+function rememberKey(key) {
+  try {
+    if (key) localStorage.setItem(KEY, key);
+    else localStorage.removeItem(KEY);
+    return localStorage.getItem(KEY) === (key || null);
+  } catch {
+    return false;
+  }
+}
 const CARDS = 'mc_cards_v1';
 const FIELDS = ['asrLanguage', 'llmProvider', 'vadSilenceMs', 'meetingContext'];
 const old = load('mc_settings_v1', {});
@@ -35,6 +45,11 @@ const settings = {
   ...load(SETTINGS, {}), pair: '', openaiKey: '',
 };
 try { settings.pair = sessionStorage.getItem('mc_pair') || ''; } catch {}
+
+try {
+  const key = localStorage.getItem(KEY);
+  if (!settings.pair && /^sk-[!-~]+$/.test(key)) settings.openaiKey = key;
+} catch {}
 
 let lines = []; // {id, text, state: 'wait' | 'ok' | 'fail', note}
 let cards = load(CARDS, []);
@@ -344,6 +359,8 @@ function openSettings() {
   $('mode').value = settings.pair ? 'mac' : 'direct';
   showMode();
   $('openaiKey').value = settings.openaiKey;
+  $('remember').checked = false;
+  try { $('remember').checked = !!settings.openaiKey && localStorage.getItem(KEY) === settings.openaiKey; } catch {}
   $('pair').value = settings.pair;
   for (const f of FIELDS) $(f).value = String(settings[f]);
   $('test').textContent = '';
@@ -355,7 +372,8 @@ $('forget').onclick = () => {
   halt();
   settings.openaiKey = settings.pair = $('openaiKey').value = $('pair').value = '';
   try { sessionStorage.removeItem('mc_pair'); } catch {}
-  $('test').textContent = '本页凭证已清除。';
+  $('remember').checked = false;
+  $('test').textContent = rememberKey('') ? '已清除实时版的本地密钥和本页凭证。' : '本页已清除，无法确认本地密钥是否删除，请检查浏览器的网站数据。';
 };
 $('close').onclick = () => $('settings').close();
 $('form').onsubmit = (e) => {
@@ -366,7 +384,11 @@ $('form').onsubmit = (e) => {
   settings.vadSilenceMs = Number(settings.vadSilenceMs) || 600;
   try { sessionStorage.setItem('mc_pair', settings.pair); } catch {}
   save(SETTINGS, Object.fromEntries(FIELDS.map(k => [k, settings[k]])));
-  say(mic ? '重新开始听后，新的转写设置生效。' : '');
+  const key = $('remember').checked ? settings.openaiKey : '';
+  const stored = rememberKey(key);
+  const notice = stored ? (key ? '已在此设备记住 Key。' : '') :
+    (key ? '本地保存失败，仅本次可用。请检查浏览器存储设置。' : '无法确认旧密钥是否已删除，请检查浏览器的网站数据。');
+  say(notice + (mic ? '重新开始听后，新的转写设置生效。' : ''));
   $('settings').close();
 };
 $('tryKey').onclick = async () => {
